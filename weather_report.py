@@ -2246,7 +2246,22 @@ def goes_sky(fetch: bool = True) -> pd.DataFrame:
         df.index = df.index.tz_convert(TZ)
         df = df[df.index >= pd.Timestamp(now - dt.timedelta(days=GOES_DAYS)).tz_convert(TZ)]
     _GOES["df"] = df
+    _GOES.pop("error", None)
     return df
+
+
+def goes_status() -> str:
+    """Status line for the satellite sky data used on this run's station pages. Data whose
+    newest hour is more than 4 hours old counts as failed (nothing new came in)."""
+    if "error" in _GOES:
+        return f"failed: {_GOES['error']}"
+    df = _GOES.get("df")
+    if df is None:
+        return "not used"
+    if df.empty:
+        return "failed: no satellite data"
+    age = (dt.datetime.now(TZ) - df.index.max()).total_seconds() / 3600
+    return "ok" if age < 4 else f"failed: newest hour {age:.0f} h old"
 
 
 def sky_daily(sky: pd.DataFrame, sid: str) -> pd.DataFrame:
@@ -2364,6 +2379,7 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
             sky = goes_sky()
         except Exception as e:  # satellite data is extra; never fail the station pages over it
             print(f"  GOES sky data unavailable: {e}", file=sys.stderr)
+            _GOES["error"] = f"{type(e).__name__}"
 
     first = True
     for s in stations:
@@ -2445,8 +2461,12 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
 # --------------------------------------------------------------------------- title + contents
 def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str]],
                subtitle: str = "Comprehensive weather report", window: str | None = None,
-               sources: list[str] | None = None):
-    fig = plt.figure(figsize=PAGE)
+               sources: list[str] | None = None) -> list:
+    """Title page(s): contents, source status and sources. Runs onto more pages when the
+    list is too long; contents page numbers count every title page."""
+    figs = [plt.figure(figsize=PAGE)]
+    fig = figs[0]
+    BOTTOM = 0.05
     fig.text(0.06, 0.90, site.title, fontsize=24, weight="bold", color=C_TEXT)
     fig.text(0.06, 0.862, subtitle, fontsize=15, color=C_MUTED)
     fig.text(0.06, 0.832, f"Generated {rep.generated:%A, %B %d %Y at %H:%M %Z}  ·  "
@@ -2454,9 +2474,10 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
              color=C_MUTED)
     y = 0.78
     fig.text(0.06, y, "Contents", fontsize=12, weight="bold"); y -= 0.03
+    page_refs = []  # filled in once the number of title pages is known
     for name, page in rep.toc:
         fig.text(0.08, y, name, fontsize=10)
-        fig.text(0.80, y, f"p. {page + 1}", fontsize=10, ha="right", color=C_MUTED)
+        page_refs.append((fig.text(0.80, y, "", fontsize=10, ha="right", color=C_MUTED), page))
         y -= 0.024
     y -= 0.03
     fig.text(0.06, y, "Source status", fontsize=12, weight="bold"); y -= 0.03
@@ -2474,10 +2495,17 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
                "https://api.synopticdata.com/v2 (fallback)",
                "https://api.weather.gov (station observations, fallback)",
                f"{GOES_BUCKET} (GOES-18 cloud optical depth {GOES_COD}, sunlight {GOES_DSR})"])
+    if y - 0.025 - 0.018 * min(3, len(srcs)) < BOTTOM:  # don't strand the heading
+        fig = plt.figure(figsize=PAGE); figs.append(fig); y = 0.93
     fig.text(0.06, y, "Sources", fontsize=12, weight="bold"); y -= 0.025
     for s in srcs:
+        if y < BOTTOM:
+            fig = plt.figure(figsize=PAGE); figs.append(fig); y = 0.93
+            fig.text(0.06, y, "Sources (cont.)", fontsize=12, weight="bold"); y -= 0.025
         fig.text(0.08, y, s[:115], fontsize=6.8, color=C_MUTED, family="monospace"); y -= 0.018
-    return fig
+    for txt, page in page_refs:
+        txt.set_text(f"p. {page + len(figs)}")
+    return figs
 
 
 # --------------------------------------------------------------------------- main
@@ -2493,7 +2521,8 @@ def write_report(site: Site, sections: list, out: str, now: dt.datetime, doc_tit
             rep = Report(pdf, generated=now, label=doc_title)
             if toc_in is not None:
                 rep.toc = toc_in
-                rep.save(make_title(rep, statuses_in))
+                for fig in make_title(rep, statuses_in):
+                    rep.save(fig)
                 rep.toc = []
             for name, fn in sections:
                 print(f"- [{site.key}] {name} ...", flush=True)
@@ -2584,6 +2613,9 @@ def build_report(site: Site, args, overrides: dict[str, str], now: dt.datetime,
                          lambda r: ncei_section(r, args.days, site.ncei_ghcnd, site.snow_station)))
     sections.append((f"History: {site.history_label}",
                      lambda r: station_section(r, site, args.synoptic_token, args.days, overrides)))
+    # no pages of its own: reports how the station pages' satellite sky data came in; a
+    # failure marks the run incomplete, so the catch-up run tries again
+    sections.append(("Satellite sky (GOES-18)", lambda r: goes_status()))
     sections.append(("Avalanches past 7 days (UAC)", lambda r: avalanche_activity_section(r)))
 
     statuses = write_report(site, sections, out, now, f"{site.title} weather report",

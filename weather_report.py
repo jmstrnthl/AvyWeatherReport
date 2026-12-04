@@ -1994,7 +1994,8 @@ def fetch_station_obs(stations_cfg: list[tuple], token: str | None, days: int,
 GOES_BUCKET = "https://noaa-goes18.s3.amazonaws.com/"  # NOAA open data on AWS, no key
 GOES_COD = "ABI-L2-CODC"   # Cloud Optical Depth, CONUS sector (first file of each hour used)
 GOES_DSR = "ABI-L2-DSRF"   # Downward Shortwave Radiation at the surface, full disk
-GOES_DAYS = 7              # sky panels show the last 7 days
+GOES_DAYS = 30             # each run fills in any missing hours of the last 30 days
+GOES_KEEP_DAYS = 400       # saved hours are kept this long (season report, like station data)
 GOES_CACHE = os.path.join(CACHE_DIR, "goes_sky.csv")
 # cloud optical depth tau: < 3.6 thin, 3.6-23 medium, > 23 thick (ISCCP classes)
 TAU_BOUNDS = [0, 1, 3.6, 10, 23, 60, 400]
@@ -2003,6 +2004,7 @@ TAU_NORM = BoundaryNorm(TAU_BOUNDS, TAU_CMAP.N)
 TAU_ALPHA = 0.4
 C_TAU, C_SUN = "#8a8a8a", "#666666"
 SUN_MIN_DAY_HOURS = 8      # daily sunlight totals need at least this many daylight hours
+SKY_UNITS = "pct"          # sunlight line: "pct" = % of clear sky, "wm2" = W/m2 (--sky-units)
 _GOES: dict = {}           # this run's result, shared by every report
 
 
@@ -2192,10 +2194,11 @@ def _goes_hour(hour: dt.datetime, points: dict, elevs: dict) -> dict | None:
     return row
 
 
-def goes_sky(fetch: bool = True) -> pd.DataFrame:
-    """Hourly GOES-18 cloud thickness and sunlight for every station in every report, last
-    GOES_DAYS days, indexed in local time. Saved hours are kept in data/goes_sky.csv, so
-    each run only downloads hours it doesn't have yet. fetch=False: saved hours only."""
+def goes_sky(fetch: bool = True, days: int = GOES_DAYS) -> pd.DataFrame:
+    """Hourly GOES-18 cloud thickness and sunlight for every station in every report, indexed
+    in local time: every saved hour (up to GOES_KEEP_DAYS) in data/goes_sky.csv, after
+    downloading any hours of the last `days` days it doesn't have yet.
+    fetch=False: saved hours only, no downloads (season report)."""
     if "df" in _GOES:
         return _GOES["df"]
     stations = {sid: el for site in SITES.values() for _, el, sid in site.stations}
@@ -2204,7 +2207,7 @@ def goes_sky(fetch: bool = True) -> pd.DataFrame:
         cache = pd.read_csv(GOES_CACHE, index_col=0)
         cache.index = pd.to_datetime(cache.index, utc=True)
     now = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
-    hours = [now - dt.timedelta(hours=h) for h in range(1, GOES_DAYS * 24 + 1)]
+    hours = [now - dt.timedelta(hours=h) for h in range(1, days * 24 + 1)]
     new_station = any(f"{s}_tau" not in cache.columns for s in stations)
 
     def needed(h):
@@ -2237,14 +2240,13 @@ def goes_sky(fetch: bool = True) -> pd.DataFrame:
         if rows:
             fresh = pd.DataFrame.from_dict(rows, orient="index")
             cache = fresh.combine_first(cache) if not cache.empty else fresh
-        cutoff = pd.Timestamp(now - dt.timedelta(days=GOES_DAYS + 3))
+        cutoff = pd.Timestamp(now - dt.timedelta(days=GOES_KEEP_DAYS))
         cache = cache[cache.index >= cutoff].sort_index()
         os.makedirs(CACHE_DIR, exist_ok=True)
         cache.round(2).to_csv(GOES_CACHE)
     df = cache.copy()
     if not df.empty:
         df.index = df.index.tz_convert(TZ)
-        df = df[df.index >= pd.Timestamp(now - dt.timedelta(days=GOES_DAYS)).tz_convert(TZ)]
     _GOES["df"] = df
     _GOES.pop("error", None)
     return df
@@ -2266,24 +2268,28 @@ def goes_status() -> str:
 
 def sky_daily(sky: pd.DataFrame, sid: str) -> pd.DataFrame:
     """Per local day: tau (mean cloud optical depth, days with >= 12 hours), pct (sunlight as
-    % of clear sky) and kwh (sunlight total, kWh/m2), both over the day's daylight hours."""
+    % of clear sky), wm2 (mean sunlight over the daylight hours, W/m2) and kwh (sunlight
+    total, kWh/m2), all over the day's daylight hours."""
     cols = [f"{sid}_tau", f"{sid}_sun", f"{sid}_clear"]
     if sky.empty or any(c not in sky for c in cols):
-        return pd.DataFrame(columns=["tau", "pct", "kwh"])
+        return pd.DataFrame(columns=["tau", "pct", "wm2", "kwh"])
     tau = sky[f"{sid}_tau"].dropna()
     td = tau.index.normalize().tz_localize(None)
     out = pd.DataFrame({"tau": tau.groupby(td).mean()[tau.groupby(td).size() >= 12]})
     j = sky[[f"{sid}_sun", f"{sid}_clear"]].dropna()
     j = j[j[f"{sid}_clear"] > 0]
     jd = j.index.normalize().tz_localize(None)
-    g = j.groupby(jd).sum()[j.groupby(jd).size() >= SUN_MIN_DAY_HOURS]
+    n = j.groupby(jd).size()
+    g = j.groupby(jd).sum()[n >= SUN_MIN_DAY_HOURS]
     out = out.join(pd.DataFrame({"pct": 100 * g[f"{sid}_sun"] / g[f"{sid}_clear"],
+                                 "wm2": g[f"{sid}_sun"] / n[g.index],
                                  "kwh": g[f"{sid}_sun"] / 1000}), how="outer")
     return out
 
 
-def _sky_axes(ax, tau_top: float):
-    """tau on the left axis (bars), sunlight % of clear sky on a right axis (line)."""
+def _sky_axes(ax, tau_top: float, sun_max: float = 0.0):
+    """tau on the left axis (bars), sunlight on a right axis (line): % of clear sky, or
+    W/m2 with --sky-units wm2 (axis from 0 to at least 600, past the largest value)."""
     ax.set_ylim(0, tau_top)
     ticks = [t for t in (0, 10, 23, 60) if t <= tau_top]
     ax.set_yticks(ticks, [f"{t:g}" for t in ticks])
@@ -2291,13 +2297,19 @@ def _sky_axes(ax, tau_top: float):
     ax.tick_params(axis="y", labelsize=6.5)
     ax.set_axisbelow(True)
     sa = ax.twinx()
-    sa.set_ylim(0, 135)
-    sa.set_yticks([0, 50, 100], ["0%", "50%", "100%"])
+    if SKY_UNITS == "wm2":
+        top = max(600.0, float(np.ceil(sun_max * 1.25 / 100) * 100))
+        sa.set_ylim(0, top)
+        sa.set_yticks(np.arange(0, top + 1, 200 if top <= 1000 else 400))
+        sa.set_ylabel("sun, W/m²", fontsize=7, color=C_SUN)
+    else:
+        sa.set_ylim(0, 135)
+        sa.set_yticks([0, 50, 100], ["0%", "50%", "100%"])
+        sa.set_ylabel("sun, % clear", fontsize=7, color=C_SUN)
     sa.tick_params(axis="y", labelsize=6.5, colors=C_SUN, length=2)
     sa.spines["right"].set_visible(True)
     sa.spines["right"].set_color(C_SUN)
     sa.grid(False)
-    sa.set_ylabel("sun, % clear", fontsize=7, color=C_SUN)
     return sa
 
 
@@ -2305,28 +2317,33 @@ def _tau_colors(v):
     return [TAU_CMAP(TAU_NORM(x)) for x in v]
 
 
-def sky_chart(ax, sky: pd.DataFrame, sid: str):
-    """Daily sky panel under the 30-day wind chart: cloud optical depth tau as shaded bars,
-    sunlight as % of clear sky (line) with the day's total in kWh/m2 above each point."""
+def sky_chart(ax, sky: pd.DataFrame, sid: str, period: str):
+    """Daily sky panel under the wind chart: cloud optical depth tau as shaded bars,
+    sunlight as % of clear sky (line) with the day's total in kWh/m2 above each point
+    (numbers left off past ~5 weeks, where they would crowd: the season report)."""
     d = sky_daily(sky, sid)
+    col = "wm2" if SKY_UNITS == "wm2" else "pct"
     tau = d["tau"].dropna()
-    sa = _sky_axes(ax, max(30.0, float(tau.max()) * 1.25 if len(tau) else 30.0))
+    sa = _sky_axes(ax, max(30.0, float(tau.max()) * 1.25 if len(tau) else 30.0),
+                   float(d[col].max()) if d[col].notna().any() else 0.0)
+    top = sa.get_ylim()[1]
     if len(tau):
         ax.bar(mdates.date2num(tau.index), tau, width=0.8, color=_tau_colors(tau),
                alpha=TAU_ALPHA, lw=0, zorder=2)
-    p = d.dropna(subset=["pct"])
+    p = d.dropna(subset=[col])
+    long = len(p) > 35
     if len(p):
         x = mdates.date2num(p.index)
-        sa.plot(x, p["pct"], color=C_SUN, lw=1.6, marker="o", ms=3.2, zorder=3)
-        for xi, v, k in zip(x, p["pct"], p["kwh"]):
-            sa.text(xi, v + 7, f"{k:.1f}", ha="center", fontsize=5.5, color=C_SUN)
-    ax.set_title(f"Sky — GOES-18 satellite, last {GOES_DAYS} days", loc="left", fontsize=10,
-                 weight="bold")
-    ax.text(0.01, 0.9, "Gray bars: cloud thickness τ (darker = thicker; under 3.6 thin, "
-                       "over 23 thick)\nLine: sunlight reaching the ground, % of a clear-sky day"
-                       "\nNumbers: sunlight total, kWh/m² per day",
-            transform=ax.transAxes, ha="left", va="top", fontsize=7, color=C_MUTED,
-            linespacing=1.35)
+        sa.plot(x, p[col], color=C_SUN, lw=1.2 if long else 1.6, marker="o",
+                ms=2 if long else 3.2, zorder=3)
+        if not long:
+            for xi, v, k in zip(x, p[col], p["kwh"]):
+                sa.text(xi, v + top * 0.05, f"{k:.1f}", ha="center", fontsize=5.5, color=C_SUN)
+    ax.set_title(f"Sky (GOES-18), {period}", loc="left", fontsize=10, weight="bold")
+    ax.text(1.0, 1.04, "bars: cloud \u03c4, darker = thicker  \u00b7  line: sun, "
+                       + ("daylight avg W/m\u00b2" if SKY_UNITS == "wm2" else "% of clear sky")
+                       + ("" if long else "  \u00b7  numbers: kWh/m\u00b2/day"),
+            transform=ax.transAxes, ha="right", va="bottom", fontsize=6.8, color=C_MUTED)
 
 
 def recent_sky_chart(ax, sky: pd.DataFrame, sid: str, obs: pd.DataFrame, hours: int = 24):
@@ -2340,11 +2357,15 @@ def recent_sky_chart(ax, sky: pd.DataFrame, sid: str, obs: pd.DataFrame, hours: 
         lo, hi = recent.index.min(), recent.index.max() + pd.Timedelta(hours=1)
         s = sky[(sky.index >= lo) & (sky.index <= hi)]
         tau = s[tau_col].dropna()
-        sa = _sky_axes(ax, max(30.0, float(tau.max()) * 1.25 if len(tau) else 30.0))
+        if SKY_UNITS == "wm2":  # W/m2, 0 at night, so the line runs through the whole day
+            line = s[sun_col]
+        else:  # % of clear sky only with the sun well up (lower = too noisy)
+            line = (100 * s[sun_col] / s[clr_col]).where(s[clr_col] >= 150)
+        sa = _sky_axes(ax, max(30.0, float(tau.max()) * 1.25 if len(tau) else 30.0),
+                       float(line.max()) if line.notna().any() else 0.0)
         ax.bar(tau.index, tau, width=1 / 24 * 0.9, color=_tau_colors(tau), alpha=TAU_ALPHA,
                lw=0, zorder=2)
-        pct = (100 * s[sun_col] / s[clr_col]).where(s[clr_col] >= 150)
-        full = pct.reindex(pd.date_range(lo.floor("h"), hi.floor("h"), freq="h"))
+        full = line.reindex(pd.date_range(lo.floor("h"), hi.floor("h"), freq="h"))
         sa.plot(full.index, full, color=C_SUN, lw=1.5, marker="o", ms=2.2, zorder=3)
     ax.set_title("Sky, last 24 h", loc="left", fontsize=9, weight="bold")
 
@@ -2374,12 +2395,11 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
         series = {stid: merge_cache(stid, df) for stid, df in series.items()}
     window_start = pd.Timestamp(dt.datetime.now(TZ).date() - dt.timedelta(days=days - 1)).tz_localize(TZ)
     sky = pd.DataFrame()
-    if recent_panels and not saved_only:
-        try:
-            sky = goes_sky()
-        except Exception as e:  # satellite data is extra; never fail the station pages over it
-            print(f"  GOES sky data unavailable: {e}", file=sys.stderr)
-            _GOES["error"] = f"{type(e).__name__}"
+    try:
+        sky = goes_sky(fetch=not saved_only)
+    except Exception as e:  # satellite data is extra; never fail the station pages over it
+        print(f"  GOES sky data unavailable: {e}", file=sys.stderr)
+        _GOES["error"] = f"{type(e).__name__}"
 
     first = True
     for s in stations:
@@ -2396,10 +2416,11 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
                 else sources.get(s["stid"], "?"))
         t, w, wd = daily_stats(obs, days)
         tau_col = f"{s['stid']}_tau"
-        has_sky = recent_panels and tau_col in sky and sky[tau_col].notna().any()
+        has_sky = (tau_col in sky
+                   and sky.loc[sky.index >= window_start, tau_col].notna().any())
 
         # left column: 30-day daily charts (shared date axis), with the satellite sky panel
-        # (cloud thickness + sunlight, last 7 days) under the wind chart
+        # (cloud thickness + sunlight) under the wind chart
         # right column: last-24-hour temperature, wind/gust, sky, and the wind rose
         # (left out of the season report, which shows only the season-long charts)
         fig = plt.figure(figsize=LAND)
@@ -2409,7 +2430,8 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
                                   hspace=0.5 if has_sky else 0.4, wspace=0.24, left=0.06,
                                   right=0.945, top=0.86, bottom=0.07)
         else:
-            gs = fig.add_gridspec(3, 1, height_ratios=heights, hspace=0.4, left=0.06,
+            gs = fig.add_gridspec(len(heights), 1, height_ratios=heights,
+                                  hspace=0.5 if has_sky else 0.4, left=0.06,
                                   right=0.93, top=0.86, bottom=0.07)
         a1 = fig.add_subplot(gs[0, 0])
         a2 = fig.add_subplot(gs[1, 0], sharex=a1)
@@ -2432,7 +2454,7 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
                                 "color: steepest 2-h warming")
         wind_chart(a2, w, "Daily wind speed")
         if has_sky:
-            sky_chart(asky, sky, s["stid"])
+            sky_chart(asky, sky[sky.index >= window_start], s["stid"], period)
             plt.setp(asky.get_xticklabels(), visible=False)
         direction_chart(a3, wd, "Daily wind direction")
         date_axis(a3)
@@ -2648,14 +2670,29 @@ def main(argv=None):
                          "(NCEI, station history, avalanches) from the saved station data")
     ap.add_argument("--season-start", default="10-23",
                     help="season start as MM-DD (default 10-23); the most recent one is used")
+    ap.add_argument("--sky-units", choices=["pct", "wm2"], default="pct",
+                    help="Sky panel sunlight line: pct = %% of clear sky (default), "
+                         "wm2 = W/m2 (daily: daylight average; 24 h: hourly)")
+    ap.add_argument("--sky-backfill", action="store_true",
+                    help="download any missing GOES-18 sky hours back to the season start "
+                         "(--season-start) into data/goes_sky.csv, then exit")
     ap.add_argument("--stid", action="append", default=[],
                     help="override a station ID, e.g. --stid 'ALTA - BASE=ATB' (repeatable)")
     args = ap.parse_args(argv)
 
+    global SKY_UNITS
+    SKY_UNITS = args.sky_units
     now = dt.datetime.now(TZ)
     os.makedirs(args.outdir, exist_ok=True)
     overrides = dict(s.split("=", 1) for s in args.stid)
     sites = list(SITES.values()) if args.site == "all" else [SITES[args.site]]
+
+    if args.sky_backfill:
+        start = season_start_date(now.date(), args.season_start)
+        df = goes_sky(days=(now.date() - start).days + 1)
+        print(f"{GOES_CACHE}: {len(df)} hours, {df.index.min():%Y-%m-%d} to "
+              f"{df.index.max():%Y-%m-%d %H:%M}")
+        return []
 
     if args.season:
         start = season_start_date(now.date(), args.season_start)

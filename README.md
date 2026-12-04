@@ -35,7 +35,7 @@ The newest reports are always at these links (updated after every scheduled run)
    depth.
 7. **Station history** (one page per station) – 30-day daily temperature (box-and-whisker,
    colored by the day's steepest 2-hour warming), wind speed, a **Sky** panel (GOES-18 satellite,
-   last 7 days: cloud thickness as optical depth τ, and sunlight reaching the ground as % of a
+   30 days: cloud thickness as optical depth τ, and sunlight reaching the ground as % of a
    clear-sky day with the daily total in kWh/m²), wind direction, and the last 24 hours of
    temperature, wind and gusts, sky, and a wind rose.
 8. **Avalanches past 7 days** – UAC avalanches in the Salt Lake region by aspect and elevation,
@@ -108,7 +108,9 @@ python weather_report.py [options]
 | `--synoptic-token TOKEN` | Synoptic Data token (or set `SYNOPTIC_TOKEN`); only a fallback source |
 | `--stid "NAME=ID"` | Override a station's ID, e.g. `--stid "ALTA - BASE=ATB"` (repeatable) |
 | `--season` | Build **season history reports** instead of the daily reports (see below) |
-| `--season-start MM-DD` | Season start for `--season` (default `10-23`; the most recent one is used) |
+| `--season-start MM-DD` | Season start for `--season` and `--sky-backfill` (default `10-23`; the most recent one is used) |
+| `--sky-units pct\|wm2` | Sky panel sunlight line: `pct` = % of a clear-sky day (default), `wm2` = W/m² (30-day: daylight average; 24-hour: hourly) |
+| `--sky-backfill` | Download any missing GOES-18 sky hours back to the season start into `data/goes_sky.csv`, then exit (once per season; ~15–30 min) |
 
 Examples:
 
@@ -137,7 +139,8 @@ start to today, with **history only** (no forecasts):
 
 - the NCEI co-op page for the whole season;
 - every station page, built from the saved station data in `data/` (no scraping), with the
-  season-long charts only;
+  season-long charts only, including the Sky panel from the saved satellite data (run
+  `--sky-backfill` once early in the season to fill it from the season start);
 - **Avalanches This Season** – the season's UAC avalanches (aspect/elevation plots and counts);
 - **Avalanche Activity by Week** – heatmaps of avalanches per week by problem, aspect and
   elevation band.
@@ -159,7 +162,8 @@ readings GitHub has collected.
   in small pieces with HTTP range requests) from NOAA's public AWS bucket. Clear-sky sunlight
   for each station and hour is computed from the sun's position and the station's elevation.
   Hourly τ, sunlight and clear-sky sunlight (W/m²) for every station are saved in
-  `data/goes_sky.csv`, so each run only downloads new hours (the first run takes ~2–3 minutes).
+  `data/goes_sky.csv` for up to 400 days. Each run fills in any missing hours of the last 30
+  days, so normally it downloads only the new ones; `--sky-backfill` fills the season.
   Both satellite values assume open, flat ground: they don't see canyon terrain shading.
 - **Sensor spikes** in station snow depth and 6-hour snowfall are filtered out (the page says
   how many).

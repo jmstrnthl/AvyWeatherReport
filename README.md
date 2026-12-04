@@ -34,8 +34,10 @@ The newest reports are always at these links (updated after every scheduled run)
    station (found with the HOMR API), plus a nearby station's 6-hour snowfall and hourly snow
    depth.
 7. **Station history** (one page per station) – 30-day daily temperature (box-and-whisker,
-   colored by the day's steepest 2-hour warming), wind speed, wind direction, GOES-18 satellite
-   cloud cover for the last 7 days, and the last 24 hours of temperature, wind and a wind rose.
+   colored by the day's steepest 2-hour warming), wind speed, a **Sky** panel (GOES-18 satellite,
+   last 7 days: cloud thickness as optical depth τ, and sunlight reaching the ground as % of a
+   clear-sky day with the daily total in kWh/m²), wind direction, and the last 24 hours of
+   temperature, wind and gusts, sky, and a wind rose.
 8. **Avalanches past 7 days** – UAC avalanches in the Salt Lake region by aspect and elevation,
    each avalanche colored by problem and faded by age, plus counts by type, problem, weak layer
    and trigger.
@@ -61,7 +63,7 @@ Each run:
 - emails the PDFs with the subject `YYYYMMDD Utah Avy Weather Report` (catch-up runs add
   `(updated)`);
 - publishes the PDFs, `index.html` and `status.json` to GitHub Pages;
-- commits new station readings and satellite cloud cover to `data/` ("Update station
+- commits new station readings and satellite sky data to `data/` ("Update station
   history"), so pull before working locally: `git pull`.
 
 **Repository secrets** (Settings → Secrets and variables → Actions):
@@ -152,9 +154,13 @@ readings GitHub has collected.
 - **Station data:** weather.gov station pages first, then Synoptic (if a token is set), then
   the NWS API. Readings are saved to `data/obs_<ID>.csv` (up to 400 days) and merged in, so
   history builds up even when a source has less.
-- **Satellite cloud cover:** one GOES-18 Clear Sky Mask image per hour from NOAA's public
-  AWS bucket; the hourly values for every station are saved in `data/goes_cloud.csv`, so each
-  run only downloads new hours.
+- **Satellite sky data:** per hour, one GOES-18 Cloud Optical Depth image (CONUS) and, while
+  the sun is up, the matching Downward Shortwave Radiation (surface sunlight, full disk; read
+  in small pieces with HTTP range requests) from NOAA's public AWS bucket. Clear-sky sunlight
+  for each station and hour is computed from the sun's position and the station's elevation.
+  Hourly τ, sunlight and clear-sky sunlight (W/m²) for every station are saved in
+  `data/goes_sky.csv`, so each run only downloads new hours (the first run takes ~2–3 minutes).
+  Both satellite values assume open, flat ground: they don't see canyon terrain shading.
 - **Sensor spikes** in station snow depth and 6-hour snowfall are filtered out (the page says
   how many).
 - A section that still fails becomes an error page; the rest of the report builds normally.
@@ -173,7 +179,8 @@ adding a forecast point or station is a one-line change.
 - weather.gov station timeseries: <https://www.weather.gov/wrh/timeseries>
 - University of Utah ensemble plumes: <https://weather.utah.edu>
 - NCEI HOMR and Access Data Service: <https://www.ncei.noaa.gov/access/homr/api>
-- GOES-18 Clear Sky Mask (NOAA Open Data on AWS): `noaa-goes18` bucket
+- GOES-18 Cloud Optical Depth (ABI-L2-CODC) and Downward Shortwave Radiation (ABI-L2-DSRF),
+  NOAA Open Data on AWS: `noaa-goes18` bucket
 - Synoptic Data (optional): <https://synopticdata.com>
 
 ## Older version

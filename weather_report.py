@@ -85,7 +85,7 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 from matplotlib.backends.backend_pdf import PdfFile, PdfPages, RendererPdf
-from matplotlib.colors import LinearSegmentedColormap, Normalize
+from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, ListedColormap, Normalize
 from PIL import Image
 
 # --------------------------------------------------------------------------- config
@@ -1099,7 +1099,7 @@ def forecast_charts_page(rep: Report, fc: pd.DataFrame, title: str, where: str, 
                  + ", direction (top)", loc="left", fontsize=7.5, color=C_MUTED)
 
     ax = axes[2]
-    ax.bar(fc.index, fc["pop"], width=1 / 24, color=C_COOL, alpha=0.75, label="Precip. potential")
+    ax.bar(fc.index, fc["pop"], width=1 / 24, color=C_COOL, alpha=0.6, label="Precip. potential")
     ax.set_ylim(0, 100); ax.set_ylabel("%")
     ax.legend(loc="upper left", fontsize=7.5, frameon=False)
 
@@ -1114,6 +1114,8 @@ def forecast_charts_page(rep: Report, fc: pd.DataFrame, title: str, where: str, 
     ax.tick_params(axis="x", labelsize=7.5)
     for a in axes:
         a.grid(True, which="major", axis="x", color="#bbbbbb")
+    for a in axes + right:
+        a.set_axisbelow(True)  # grid lines behind the bars and lines
     for a in axes[:-1]:
         plt.setp(a.get_xticklabels(), visible=False)
     draw_daily_summary(fig, fc, top=0.255)
@@ -1179,8 +1181,8 @@ def next24_charts(axes, fc: pd.DataFrame):
                  color=C_MUTED)
 
     ax = axes[2]  # precipitation potential
-    ax.bar(t, fc["pop"], width=0.8 / 24, color=C_COOL, alpha=0.8)
-    for x, v in zip(t, fc["pop"]):
+    ax.bar(t, fc["pop"], width=0.8 / 24, color=C_COOL, alpha=0.6)
+    for x, v in zip(t[::2], fc["pop"][::2]):  # every other bar
         if np.isfinite(v) and v > 0:
             ax.text(x, v + 3, f"{v:.0f}", va="bottom", **lbl)
     ax.set_ylim(0, 115)
@@ -1188,7 +1190,7 @@ def next24_charts(axes, fc: pd.DataFrame):
     ax.set_title("Precip. potential %", loc="left", fontsize=7, color=C_MUTED)
 
     ax = axes[3]  # sky cover
-    ax.bar(t, fc.sky, width=0.8 / 24, color="#9aa5b1", alpha=0.7)
+    ax.bar(t, fc.sky, width=0.8 / 24, color="#9aa5b1", alpha=0.6)
     for x, v in zip(t[::2], fc.sky[::2]):
         if np.isfinite(v):
             ax.text(x, v + 3, f"{v:.0f}", va="bottom", **lbl)
@@ -1792,7 +1794,7 @@ def recent_wind_chart(ax, obs: pd.DataFrame, hours: int = 24):
         return
     ax.plot(r.index, r.wind, color=C_WIND, lw=1.6, label="Wind")
     if r.gust.notna().any():
-        ax.scatter(r.index, r.gust, marker="^", s=12, color=C_GUST, label="Gust", zorder=3)
+        ax.plot(r.index, r.gust, color=C_GUST, lw=1.4, alpha=0.55, label="Gust", zorder=3)
     ax.set_ylim(0, np.nanmax([r.wind.max(), r.gust.max(), 5]) * 1.3)
     ax.set_ylabel("mph")
     ax.legend(loc="upper left", fontsize=6.5, frameon=False, ncol=2)
@@ -1988,13 +1990,70 @@ def fetch_station_obs(stations_cfg: list[tuple], token: str | None, days: int,
     return stations, series, sources
 
 
-# --------------------------------------------------------------------------- GOES cloud cover
+# --------------------------------------------------------------------------- GOES sky: cloud thickness + sunlight
 GOES_BUCKET = "https://noaa-goes18.s3.amazonaws.com/"  # NOAA open data on AWS, no key
-GOES_PRODUCT = "ABI-L2-ACMC"   # GOES-18 Clear Sky Mask, CONUS sector, every 5 minutes
-GOES_DAYS = 7                  # cloud cover shown for the last 7 days
-GOES_CACHE = os.path.join(CACHE_DIR, "goes_cloud.csv")
-C_CLOUD = "#7d7d7d"
-_GOES: dict = {}               # this run's result, shared by every report
+GOES_COD = "ABI-L2-CODC"   # Cloud Optical Depth, CONUS sector (first file of each hour used)
+GOES_DSR = "ABI-L2-DSRF"   # Downward Shortwave Radiation at the surface, full disk
+GOES_DAYS = 7              # sky panels show the last 7 days
+GOES_CACHE = os.path.join(CACHE_DIR, "goes_sky.csv")
+# cloud optical depth tau: < 3.6 thin, 3.6-23 medium, > 23 thick (ISCCP classes)
+TAU_BOUNDS = [0, 1, 3.6, 10, 23, 60, 400]
+TAU_CMAP = ListedColormap(["#e9ecef", "#cfd4da", "#adb5bd", "#7d8790", "#4f5861", "#262c33"])
+TAU_NORM = BoundaryNorm(TAU_BOUNDS, TAU_CMAP.N)
+TAU_ALPHA = 0.4
+C_TAU, C_SUN = "#8a8a8a", "#666666"
+SUN_MIN_DAY_HOURS = 8      # daily sunlight totals need at least this many daylight hours
+_GOES: dict = {}           # this run's result, shared by every report
+
+
+class RangeFile(io.RawIOBase):
+    """Read-only file over HTTP Range requests, so h5py can open a large remote file and
+    download only the pieces it reads (a few MB of a ~36 MB full-disk sunlight file)."""
+    BLOCK = 1 << 20
+
+    def __init__(self, url: str):
+        self.url, self.pos, self.cache = url, 0, {}
+        self.s = requests.Session()
+        r = self.s.head(url, timeout=60)
+        r.raise_for_status()
+        self.size = int(r.headers["Content-Length"])
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def _block(self, n):
+        if n not in self.cache:
+            a = n * self.BLOCK
+            r = self.s.get(self.url, headers={"Range": f"bytes={a}-{min(a + self.BLOCK, self.size) - 1}"},
+                           timeout=120)
+            r.raise_for_status()
+            self.cache[n] = r.content
+        return self.cache[n]
+
+    def readinto(self, buf):
+        n = min(len(buf), self.size - self.pos)
+        if n <= 0:
+            return 0
+        out, pos, end = bytearray(), self.pos, self.pos + n
+        while pos < end:
+            blk = self._block(pos // self.BLOCK)
+            off = pos % self.BLOCK
+            take = min(len(blk) - off, end - pos)
+            out += blk[off:off + take]
+            pos += take
+        buf[:n] = out
+        self.pos = end
+        return n
 
 
 def _station_latlon(stid: str) -> tuple[float, float]:
@@ -2019,73 +2078,158 @@ def _goes_xy(lat: float, lon: float, proj: dict) -> tuple[float, float]:
     return float(np.arcsin(-sy / np.sqrt(sx ** 2 + sy ** 2 + sz ** 2))), float(np.arctan(sz / sx))
 
 
-def _goes_hour(hour: dt.datetime, points: dict[str, tuple[float, float]]) -> dict | None:
-    """Cloud cover (%) at each point from the first Clear Sky Mask file of `hour` (UTC):
-    the share of good-quality pixels flagged cloudy/probably cloudy in the 3x3 block
-    (~6 km) around the point. None if the hour has no file yet or downloads keep failing."""
-    import h5py
+def cos_zenith(t_utc: pd.DatetimeIndex, lat: float, lon: float) -> np.ndarray:
+    """Cosine of the solar zenith angle (NOAA general solar position equations)."""
+    doy = np.asarray(t_utc.dayofyear)
+    hr = np.asarray(t_utc.hour + t_utc.minute / 60)
+    g = 2 * np.pi / 365 * (doy - 1 + (hr - 12) / 24)
+    eqt = 229.18 * (0.000075 + 0.001868 * np.cos(g) - 0.032077 * np.sin(g)
+                    - 0.014615 * np.cos(2 * g) - 0.040849 * np.sin(2 * g))
+    dec = (0.006918 - 0.399912 * np.cos(g) + 0.070257 * np.sin(g) - 0.006758 * np.cos(2 * g)
+           + 0.000907 * np.sin(2 * g) - 0.002697 * np.cos(3 * g) + 0.00148 * np.sin(3 * g))
+    ha = np.radians((hr * 60 + eqt + 4 * lon) / 4 - 180)
+    la = np.radians(lat)
+    return np.sin(la) * np.sin(dec) + np.cos(la) * np.cos(dec) * np.cos(ha)
 
-    prefix = f"{GOES_PRODUCT}/{hour:%Y}/{hour.timetuple().tm_yday:03d}/{hour:%H}/"
+
+def clear_sky(t_utc: pd.DatetimeIndex, lat: float, lon: float, elev_ft: float) -> np.ndarray:
+    """Sunlight on open, flat ground under a cloudless sky, W/m2: Meinel direct beam with
+    Laue's altitude correction, plus ~10% diffuse sky light."""
+    cz = cos_zenith(t_utc, lat, lon)
+    km = elev_ft * 0.3048 / 1000
+    am = 1 / np.clip(cz, 0.02, None)
+    dni = 1361 * ((1 - 0.14 * km) * 0.7 ** (am ** 0.678) + 0.14 * km)
+    return np.where(cz > 0, 1.1 * dni * cz, 0.0)
+
+
+def _goes_key(product: str, hour: dt.datetime) -> str | None:
+    """First file of `hour` (UTC) for a GOES-18 product, or None if there is none yet."""
+    prefix = f"{product}/{hour:%Y}/{hour.timetuple().tm_yday:03d}/{hour:%H}/"
+    r = requests.get(GOES_BUCKET, params={"list-type": "2", "prefix": prefix, "max-keys": "1"},
+                     timeout=60)
+    r.raise_for_status()
+    keys = re.findall(r"<Key>([^<]+)</Key>", r.text)
+    return keys[0] if keys else None
+
+
+def _goes_blocks(f, var: str, points: dict[str, tuple[float, float]]) -> dict[str, np.ndarray]:
+    """The 3x3 pixel block of `var` around each point (fill values as NaN)."""
+    p = f["goes_imager_projection"].attrs
+    proj = {k: float(np.asarray(p[k]).ravel()[0]) for k in
+            ("semi_major_axis", "semi_minor_axis", "perspective_point_height",
+             "longitude_of_projection_origin")}
+    xs, ys = f["x"], f["y"]
+    xo, xsf = float(xs.attrs["add_offset"][0]), float(xs.attrs["scale_factor"][0])
+    yo, ysf = float(ys.attrs["add_offset"][0]), float(ys.attrs["scale_factor"][0])
+    sf = float(f[var].attrs["scale_factor"][0])
+    fill = int(f[var].attrs["_FillValue"][0])
+    out = {}
+    for sid, (lat, lon) in points.items():
+        x, y = _goes_xy(lat, lon, proj)
+        i, j = round((y - yo) / ysf), round((x - xo) / xsf)
+        v = f[var][i - 1:i + 2, j - 1:j + 2].astype(float)
+        out[sid] = np.where(v == fill, np.nan, v * sf)
+    return out
+
+
+def _goes_retry(what: str, fn):
+    last = None
     for attempt in range(3):
         try:
-            listing = requests.get(GOES_BUCKET, params={"list-type": "2", "prefix": prefix,
-                                                        "max-keys": "1"}, timeout=60)
-            keys = re.findall(r"<Key>([^<]+)</Key>", listing.text)
-            if not keys:
-                return None
-            raw = requests.get(GOES_BUCKET + keys[0], timeout=120)
-            raw.raise_for_status()
-            with h5py.File(io.BytesIO(raw.content), "r") as f:
-                p = f["goes_imager_projection"].attrs
-                proj = {k: float(np.asarray(p[k]).ravel()[0]) for k in
-                        ("semi_major_axis", "semi_minor_axis", "perspective_point_height",
-                         "longitude_of_projection_origin")}
-                xs, ys = f["x"], f["y"]
-                xo, xsf = float(xs.attrs["add_offset"][0]), float(xs.attrs["scale_factor"][0])
-                yo, ysf = float(ys.attrs["add_offset"][0]), float(ys.attrs["scale_factor"][0])
-                out = {}
-                for sid, (lat, lon) in points.items():
-                    x, y = _goes_xy(lat, lon, proj)
-                    i, j = round((y - yo) / ysf), round((x - xo) / xsf)
-                    b = f["BCM"][i - 1:i + 2, j - 1:j + 2].astype(float)
-                    good = (f["DQF"][i - 1:i + 2, j - 1:j + 2] == 0) & (b != 255)
-                    out[sid] = 100 * b[good].mean() if good.any() else np.nan
-                return out
+            return fn()
         except Exception as e:
             last = e
             time.sleep(5 * (attempt + 1))
-    print(f"  GOES {hour:%Y-%m-%d %H}Z failed: {last}", file=sys.stderr)
-    return None
+    print(f"  GOES {what} failed: {last}", file=sys.stderr)
+    raise FetchError(str(last))
 
 
-def goes_cloud_cover(fetch: bool = True) -> pd.DataFrame:
-    """Hourly GOES-18 cloud cover (%) for every station in every report, last GOES_DAYS
-    days, indexed in local time. Saved hours are kept in data/goes_cloud.csv, so each run
-    only downloads the hours it doesn't have yet (one satellite file per hour).
-    fetch=False: saved hours only, no downloads (season report)."""
+def _goes_hour(hour: dt.datetime, points: dict, elevs: dict) -> dict | None:
+    """One hour (UTC) at every point:
+    <ID>_tau   mean cloud optical depth of the cloudy pixels in the 3x3 block (0 = clear)
+    <ID>_sun   satellite sunlight reaching the ground, W/m2 (0 when the sun is down)
+    <ID>_clear clear-sky sunlight for that spot and hour, W/m2 (for % of clear sky)
+    None if the hour has no cloud file yet or downloads keep failing."""
+    import h5py
+
+    def tau():
+        key = _goes_key(GOES_COD, hour)
+        if not key:
+            return None
+        raw = requests.get(GOES_BUCKET + key, timeout=120)
+        raw.raise_for_status()
+        with h5py.File(io.BytesIO(raw.content), "r") as f:
+            return _goes_blocks(f, "COD", points)
+
+    try:
+        blocks = _goes_retry(f"cloud {hour:%Y-%m-%d %H}Z", tau)
+    except FetchError:
+        return None
+    if blocks is None:
+        return None
+    row = {}
+    t = pd.DatetimeIndex([pd.Timestamp(hour)])
+    for sid, v in blocks.items():
+        cloudy = v > 0
+        row[f"{sid}_tau"] = (float(np.nanmean(v[cloudy])) if cloudy.any()
+                             else 0.0 if np.isfinite(v).any() else np.nan)
+        c = float(clear_sky(t, *points[sid], elevs[sid])[0])
+        row[f"{sid}_clear"] = c
+        row[f"{sid}_sun"] = 0.0 if c == 0 else np.nan
+    up = {sid: points[sid] for sid in points if row[f"{sid}_clear"] > 0}
+    if up:
+        def sun():
+            key = _goes_key(GOES_DSR, hour)
+            if not key:
+                return {}
+            with h5py.File(RangeFile(GOES_BUCKET + key), "r") as f:
+                return _goes_blocks(f, "DSR", up)
+        try:
+            for sid, v in _goes_retry(f"sunlight {hour:%Y-%m-%d %H}Z", sun).items():
+                row[f"{sid}_sun"] = float(np.nanmean(v)) if np.isfinite(v).any() else np.nan
+        except FetchError:
+            pass  # keep the cloud values; sunlight is retried on the next run while recent
+    return row
+
+
+def goes_sky(fetch: bool = True) -> pd.DataFrame:
+    """Hourly GOES-18 cloud thickness and sunlight for every station in every report, last
+    GOES_DAYS days, indexed in local time. Saved hours are kept in data/goes_sky.csv, so
+    each run only downloads hours it doesn't have yet. fetch=False: saved hours only."""
     if "df" in _GOES:
         return _GOES["df"]
-    stids = sorted({sid for site in SITES.values() for _, _, sid in site.stations})
+    stations = {sid: el for site in SITES.values() for _, el, sid in site.stations}
     cache = pd.DataFrame()
     if os.path.exists(GOES_CACHE):
         cache = pd.read_csv(GOES_CACHE, index_col=0)
         cache.index = pd.to_datetime(cache.index, utc=True)
     now = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
     hours = [now - dt.timedelta(hours=h) for h in range(1, GOES_DAYS * 24 + 1)]
-    new_station = any(s not in cache.columns for s in stids)
-    todo = [h for h in hours if new_station or pd.Timestamp(h) not in cache.index]
+    new_station = any(f"{s}_tau" not in cache.columns for s in stations)
+
+    def needed(h):
+        ts = pd.Timestamp(h)
+        if new_station or ts not in cache.index:
+            return True
+        if now - h > dt.timedelta(hours=12):
+            return False  # sunlight that never came for an older hour isn't retried
+        r = cache.loc[ts]
+        return any(pd.isna(r.get(f"{s}_sun")) and r.get(f"{s}_clear", 0) > 0 for s in stations)
+
+    todo = [h for h in hours if needed(h)]
     if todo and fetch:
         points = {}
-        for sid in stids:
+        for sid in stations:
             try:
                 points[sid] = _station_latlon(sid)
             except Exception as e:
                 print(f"  no coordinates for {sid}: {e}", file=sys.stderr)
+        elevs = {sid: stations[sid] for sid in points}
         t0 = time.time()
         import concurrent.futures as cf
         rows = {}
         with cf.ThreadPoolExecutor(8) as ex:
-            for hour, vals in zip(todo, ex.map(lambda h: _goes_hour(h, points), todo)):
+            for hour, vals in zip(todo, ex.map(lambda h: _goes_hour(h, points, elevs), todo)):
                 if vals:
                     rows[pd.Timestamp(hour)] = vals
         print(f"  GOES: {len(rows)} of {len(todo)} new hours in {time.time() - t0:.0f}s",
@@ -2096,7 +2240,7 @@ def goes_cloud_cover(fetch: bool = True) -> pd.DataFrame:
         cutoff = pd.Timestamp(now - dt.timedelta(days=GOES_DAYS + 3))
         cache = cache[cache.index >= cutoff].sort_index()
         os.makedirs(CACHE_DIR, exist_ok=True)
-        cache.to_csv(GOES_CACHE)
+        cache.round(2).to_csv(GOES_CACHE)
     df = cache.copy()
     if not df.empty:
         df.index = df.index.tz_convert(TZ)
@@ -2105,48 +2249,89 @@ def goes_cloud_cover(fetch: bool = True) -> pd.DataFrame:
     return df
 
 
-def _cloud_axis(ax):
-    """Right-hand 0-100% cloud axis drawn underneath `ax`'s own data."""
-    ca = ax.twinx()
-    ca.set_zorder(ax.get_zorder() - 1)
-    ax.patch.set_visible(False)
-    ca.set_ylim(0, 115)
-    ca.set_yticks([0, 50, 100], ["0%", "50%", "100%"])
-    ca.tick_params(axis="y", labelsize=6.5, colors=C_CLOUD, length=2)
-    ca.spines["right"].set_visible(True)
-    ca.spines["right"].set_color(C_CLOUD)
-    ca.grid(False)
-    return ca
+def sky_daily(sky: pd.DataFrame, sid: str) -> pd.DataFrame:
+    """Per local day: tau (mean cloud optical depth, days with >= 12 hours), pct (sunlight as
+    % of clear sky) and kwh (sunlight total, kWh/m2), both over the day's daylight hours."""
+    cols = [f"{sid}_tau", f"{sid}_sun", f"{sid}_clear"]
+    if sky.empty or any(c not in sky for c in cols):
+        return pd.DataFrame(columns=["tau", "pct", "kwh"])
+    tau = sky[f"{sid}_tau"].dropna()
+    td = tau.index.normalize().tz_localize(None)
+    out = pd.DataFrame({"tau": tau.groupby(td).mean()[tau.groupby(td).size() >= 12]})
+    j = sky[[f"{sid}_sun", f"{sid}_clear"]].dropna()
+    j = j[j[f"{sid}_clear"] > 0]
+    jd = j.index.normalize().tz_localize(None)
+    g = j.groupby(jd).sum()[j.groupby(jd).size() >= SUN_MIN_DAY_HOURS]
+    out = out.join(pd.DataFrame({"pct": 100 * g[f"{sid}_sun"] / g[f"{sid}_clear"],
+                                 "kwh": g[f"{sid}_sun"] / 1000}), how="outer")
+    return out
 
 
-def cloud_bars(ax, cloud: pd.Series):
-    """Daily mean cloud cover as faint gray bars behind the 30-day wind chart (days with
-    at least 12 hourly values)."""
-    c = cloud.dropna()
-    if c.empty:
-        return
-    day = c.index.normalize().tz_localize(None)
-    n = c.groupby(day).size()
-    daily = c.groupby(day).mean()[n >= 12]
-    ca = _cloud_axis(ax)
-    ca.bar(mdates.date2num(daily.index), daily, width=0.8, color=C_CLOUD, alpha=0.2, lw=0)
-    for x, v in zip(mdates.date2num(daily.index), daily):
-        ca.text(x, v + 2, f"{v:.0f}%", ha="center", fontsize=5.5, color=C_CLOUD)
-    ca.set_ylabel("cloud cover", fontsize=7, color=C_CLOUD)
+def _sky_axes(ax, tau_top: float):
+    """tau on the left axis (bars), sunlight % of clear sky on a right axis (line)."""
+    ax.set_ylim(0, tau_top)
+    ticks = [t for t in (0, 10, 23, 60) if t <= tau_top]
+    ax.set_yticks(ticks, [f"{t:g}" for t in ticks])
+    ax.set_ylabel("cloud τ", fontsize=7.5)
+    ax.tick_params(axis="y", labelsize=6.5)
+    ax.set_axisbelow(True)
+    sa = ax.twinx()
+    sa.set_ylim(0, 135)
+    sa.set_yticks([0, 50, 100], ["0%", "50%", "100%"])
+    sa.tick_params(axis="y", labelsize=6.5, colors=C_SUN, length=2)
+    sa.spines["right"].set_visible(True)
+    sa.spines["right"].set_color(C_SUN)
+    sa.grid(False)
+    sa.set_ylabel("sun, % clear", fontsize=7, color=C_SUN)
+    return sa
 
 
-def cloud_line(ax, cloud: pd.Series, obs: pd.DataFrame, hours: int = 24):
-    """Hourly cloud cover as a faint gray line behind the 24-hour wind chart."""
+def _tau_colors(v):
+    return [TAU_CMAP(TAU_NORM(x)) for x in v]
+
+
+def sky_chart(ax, sky: pd.DataFrame, sid: str):
+    """Daily sky panel under the 30-day wind chart: cloud optical depth tau as shaded bars,
+    sunlight as % of clear sky (line) with the day's total in kWh/m2 above each point."""
+    d = sky_daily(sky, sid)
+    tau = d["tau"].dropna()
+    sa = _sky_axes(ax, max(30.0, float(tau.max()) * 1.25 if len(tau) else 30.0))
+    if len(tau):
+        ax.bar(mdates.date2num(tau.index), tau, width=0.8, color=_tau_colors(tau),
+               alpha=TAU_ALPHA, lw=0, zorder=2)
+    p = d.dropna(subset=["pct"])
+    if len(p):
+        x = mdates.date2num(p.index)
+        sa.plot(x, p["pct"], color=C_SUN, lw=1.6, marker="o", ms=3.2, zorder=3)
+        for xi, v, k in zip(x, p["pct"], p["kwh"]):
+            sa.text(xi, v + 7, f"{k:.1f}", ha="center", fontsize=5.5, color=C_SUN)
+    ax.set_title(f"Sky — GOES-18 satellite, last {GOES_DAYS} days", loc="left", fontsize=10,
+                 weight="bold")
+    ax.text(0.01, 0.9, "Gray bars: cloud thickness τ (darker = thicker; under 3.6 thin, "
+                       "over 23 thick)\nLine: sunlight reaching the ground, % of a clear-sky day"
+                       "\nNumbers: sunlight total, kWh/m² per day",
+            transform=ax.transAxes, ha="left", va="top", fontsize=7, color=C_MUTED,
+            linespacing=1.35)
+
+
+def recent_sky_chart(ax, sky: pd.DataFrame, sid: str, obs: pd.DataFrame, hours: int = 24):
+    """Hourly sky panel under the 24-hour wind chart: tau bars and sunlight % of clear sky
+    (only with clear-sky sunlight >= 150 W/m2, i.e. the sun well up; gaps otherwise)."""
     recent = last_hours(obs, hours)
-    if recent.empty:
-        return
-    c = cloud.dropna()
-    c = c[(c.index >= recent.index.min()) & (c.index <= recent.index.max() + pd.Timedelta(hours=1))]
-    if c.empty:
-        return
-    ca = _cloud_axis(ax)
-    ca.plot(c.index, c, color=C_CLOUD, lw=1.6, alpha=0.3)
-    ca.fill_between(c.index, c, color=C_CLOUD, alpha=0.08, lw=0)
+    tau_col, sun_col, clr_col = f"{sid}_tau", f"{sid}_sun", f"{sid}_clear"
+    if recent.empty or sky.empty or tau_col not in sky:
+        sa = _sky_axes(ax, 30.0)
+    else:
+        lo, hi = recent.index.min(), recent.index.max() + pd.Timedelta(hours=1)
+        s = sky[(sky.index >= lo) & (sky.index <= hi)]
+        tau = s[tau_col].dropna()
+        sa = _sky_axes(ax, max(30.0, float(tau.max()) * 1.25 if len(tau) else 30.0))
+        ax.bar(tau.index, tau, width=1 / 24 * 0.9, color=_tau_colors(tau), alpha=TAU_ALPHA,
+               lw=0, zorder=2)
+        pct = (100 * s[sun_col] / s[clr_col]).where(s[clr_col] >= 150)
+        full = pct.reindex(pd.date_range(lo.floor("h"), hi.floor("h"), freq="h"))
+        sa.plot(full.index, full, color=C_SUN, lw=1.5, marker="o", ms=2.2, zorder=3)
+    ax.set_title("Sky, last 24 h", loc="left", fontsize=9, weight="bold")
 
 
 def station_section(rep: Report, site: Site, token: str | None, days: int,
@@ -2173,11 +2358,12 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
             df["src"] = sources[stid]
         series = {stid: merge_cache(stid, df) for stid, df in series.items()}
     window_start = pd.Timestamp(dt.datetime.now(TZ).date() - dt.timedelta(days=days - 1)).tz_localize(TZ)
-    try:
-        clouds = goes_cloud_cover(fetch=not saved_only)
-    except Exception as e:  # cloud cover is extra; never fail the station pages over it
-        print(f"  GOES cloud cover unavailable: {e}", file=sys.stderr)
-        clouds = pd.DataFrame()
+    sky = pd.DataFrame()
+    if recent_panels and not saved_only:
+        try:
+            sky = goes_sky()
+        except Exception as e:  # satellite data is extra; never fail the station pages over it
+            print(f"  GOES sky data unavailable: {e}", file=sys.stderr)
 
     first = True
     for s in stations:
@@ -2193,42 +2379,45 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
         srcs = (", ".join(sorted(obs["src"].dropna().unique())) if "src" in obs
                 else sources.get(s["stid"], "?"))
         t, w, wd = daily_stats(obs, days)
-        cloud = (clouds[s["stid"]] if s["stid"] in clouds and clouds[s["stid"]].notna().any()
-                 else None)
+        tau_col = f"{s['stid']}_tau"
+        has_sky = recent_panels and tau_col in sky and sky[tau_col].notna().any()
 
-        # left column: 30-day daily charts (shared date axis)
-        # right column: last-24-hour temperature, wind/gust, and the wind rose
+        # left column: 30-day daily charts (shared date axis), with the satellite sky panel
+        # (cloud thickness + sunlight, last 7 days) under the wind chart
+        # right column: last-24-hour temperature, wind/gust, sky, and the wind rose
         # (left out of the season report, which shows only the season-long charts)
         fig = plt.figure(figsize=LAND)
+        heights = [2.7, 2.1, 1.55, 2.0] if has_sky else [3, 2.5, 2.2]
         if recent_panels:
-            gs = fig.add_gridspec(3, 2, width_ratios=[3.0, 1.0], height_ratios=[3, 2.5, 2.2],
-                                  hspace=0.4, wspace=0.24, left=0.06, right=0.955, top=0.86,
-                                  bottom=0.07)
+            gs = fig.add_gridspec(len(heights), 2, width_ratios=[3.0, 1.0], height_ratios=heights,
+                                  hspace=0.5 if has_sky else 0.4, wspace=0.24, left=0.06,
+                                  right=0.945, top=0.86, bottom=0.07)
         else:
-            gs = fig.add_gridspec(3, 1, height_ratios=[3, 2.5, 2.2], hspace=0.4, left=0.06,
+            gs = fig.add_gridspec(3, 1, height_ratios=heights, hspace=0.4, left=0.06,
                                   right=0.93, top=0.86, bottom=0.07)
         a1 = fig.add_subplot(gs[0, 0])
         a2 = fig.add_subplot(gs[1, 0], sharex=a1)
-        a3 = fig.add_subplot(gs[2, 0], sharex=a1)
+        asky = fig.add_subplot(gs[2, 0], sharex=a1) if has_sky else None
+        a3 = fig.add_subplot(gs[-1, 0], sharex=a1)
         if recent_panels:
             b1 = fig.add_subplot(gs[0, 1])
             b2 = fig.add_subplot(gs[1, 1], sharex=b1)
-            b3 = fig.add_subplot(gs[2, 1], projection="polar")
+            bsky = fig.add_subplot(gs[2, 1], sharex=b1) if has_sky else None
+            b3 = fig.add_subplot(gs[-1, 1], projection="polar")
 
         have = t.high.notna().sum()
         header(fig, f"{title} — {period}",
                f"Station {s['stid']}  ·  data: {srcs}  ·  {len(obs):,} observations  ·  "
-               f"{have} of {days} days with data  ·  daily = local calendar day ({TZ.key})"
-               + ("  ·  gray: GOES-18 cloud cover, last 7 days" if cloud is not None else ""))
+               f"{have} of {days} days with data  ·  daily = local calendar day ({TZ.key})")
         if have < days and not saved_only:
             fig.text(0.975, 0.89, "Older days come from saved earlier runs (data/ folder) when "
                                   "a source has less history", ha="right", fontsize=7.5, color=C_WARM)
         candlestick_temp(a1, t, "Daily temperature — box: 25th–75th pct, whiskers: low/high, "
                                 "color: steepest 2-h warming")
-        wind_chart(a2, w, "Daily wind speed" + ("  +  daily mean cloud cover (gray bars, right axis)"
-                                                if cloud is not None else ""))
-        if cloud is not None:
-            cloud_bars(a2, cloud)
+        wind_chart(a2, w, "Daily wind speed")
+        if has_sky:
+            sky_chart(asky, sky, s["stid"])
+            plt.setp(asky.get_xticklabels(), visible=False)
         direction_chart(a3, wd, "Daily wind direction")
         date_axis(a3)
         plt.setp(a1.get_xticklabels(), visible=False)
@@ -2238,10 +2427,11 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
         if recent_panels:
             recent_temp_chart(b1, allobs)
             recent_wind_chart(b2, allobs)
-            if cloud is not None:
-                b2.set_title("Wind, gusts + cloud, last 24 h", loc="left", fontsize=9, weight="bold")
-                cloud_line(b2, cloud, allobs)
             hour_axis(b2)
+            if has_sky:
+                recent_sky_chart(bsky, sky, s["stid"], allobs)
+                hour_axis(bsky)
+                plt.setp(b2.get_xticklabels(), visible=False)
             b1.tick_params(axis="y", labelsize=7)
             plt.setp(b1.get_xticklabels(), visible=False)
             wind_rose(b3, allobs)
@@ -2282,7 +2472,8 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
             + (["https://www.ncei.noaa.gov/access/homr/api"] if site.ncei_ghcnd else [])
             + [f"{WRH_TIMESERIES}?site={ids}&hourly=true&hours=720",
                "https://api.synopticdata.com/v2 (fallback)",
-               "https://api.weather.gov (station observations, fallback)"])
+               "https://api.weather.gov (station observations, fallback)",
+               f"{GOES_BUCKET} (GOES-18 cloud optical depth {GOES_COD}, sunlight {GOES_DSR})"])
     fig.text(0.06, y, "Sources", fontsize=12, weight="bold"); y -= 0.025
     for s in srcs:
         fig.text(0.08, y, s[:115], fontsize=6.8, color=C_MUTED, family="monospace"); y -= 0.018
@@ -2364,8 +2555,7 @@ def build_season_report(site: Site, start: dt.date, now: dt.datetime, outdir: st
     sections.append(("Avalanche activity by week (UAC)",
                      lambda r: avalanche_heatmap_section(r, start)))
     ids = "|".join(sid for _, _, sid in site.stations)
-    srcs = ([f"data/obs_<ID>.csv (saved weather.gov station history: {ids})",
-             "data/goes_cloud.csv (saved GOES-18 cloud cover, last 7 days)"]
+    srcs = ([f"data/obs_<ID>.csv (saved weather.gov station history: {ids})"]
             + (["https://www.ncei.noaa.gov/access/homr/api", NCEI_DATA] if site.ncei_ghcnd else [])
             + [f"{UAC_EXPLORER} (avalanches, {AVY_REGION})"])
     write_report(site, sections, out, now, f"{site.title} season report",

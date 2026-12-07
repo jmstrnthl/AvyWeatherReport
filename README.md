@@ -97,6 +97,34 @@ Edit → Version: New version** so the button uses the new code (the URL stays t
 The script's settings at the top of `Code.gs` (report times, the 7-hour refresh limit,
 whether the button sends email) can be changed there.
 
+#### Checking on it
+
+- **Apps Script:** in the script editor, the **Executions** tab (list icon in the left
+  sidebar) shows every 10-minute check and any errors. `checkSetup` (function menu → Run)
+  re-checks the token and `status.json` without starting anything.
+- **GitHub:** runs the script starts show in **Actions** as `workflow_dispatch` runs; the
+  backup schedule's shows as `schedule` (most stop within seconds).
+- **Button service:** opening the Web app URL in a browser shows the reports' age, e.g.
+  `{"age_hours":1.4,"refresh_after_hours":7}` (this never starts a run).
+- If reports stop arriving on time, check the Executions tab first: an expired or deleted
+  token shows up there as `GitHub refused the run (401)`.
+
+#### Renewing the GitHub token
+
+The current token **expires December 6, 2027**. When it expires, the script can no longer
+start runs (reports then only come from GitHub's 13-hour backup schedule). About a week
+before:
+
+1. github.com → **Settings → Developer settings → Personal access tokens → Fine-grained
+   tokens** → `avy-report-scheduler` → **Regenerate token** (same repository and
+   permissions), pick the longest expiration, and copy the new token.
+2. In the Apps Script: Project Settings (gear icon) → **Script properties** → edit
+   `GITHUB_TOKEN`, paste the new token → **Save script properties**.
+3. Run `checkSetup` and look for `HTTP 200 (token works)`.
+4. Update the expiry date above.
+
+Nothing else changes: the timer, the Web app URL and `REFRESH_URL` stay the same.
+
 **Repository secrets** (Settings → Secrets and variables → Actions):
 
 | Secret | Needed for |

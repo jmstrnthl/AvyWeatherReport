@@ -7,10 +7,13 @@
 #   https://jmstrnthl.github.io/AvyWeatherReport/status.json  (what the last run got)
 # Pages must be set to "GitHub Actions" under Settings > Pages.
 #
-# Catch-up runs: 30 minutes after each main run, a second schedule checks status.json.
-# If every section of the last run succeeded it stops within seconds; if a section
-# failed (or nothing was published recently) it rebuilds everything and emails it with
-# " (updated)" added to the subject.
+# When it runs: GitHub's own schedule starts hours late, so a small Google Apps Script
+# (apps_script/Code.gs, see the README) starts this workflow instead, as a manual
+# "workflow_dispatch" run, right after 7:30 AM and 7:30 PM Mountain time. It retries a
+# run that had a failed section once (" (updated)" added to the subject), and it is also
+# behind the web page's "Refresh now" button (shown when the reports are over 7 hours old).
+# The schedule below is only a backup: it builds only if nothing has been published for
+# more than 13 hours (e.g. the Apps Script stopped), and stops within seconds otherwise.
 #
 # Email needs these repository secrets (Settings > Secrets and variables > Actions):
 #   EMAIL_TO        where to send the reports (comma-separated for several)
@@ -22,13 +25,19 @@ name: Daily weather report
 
 on:
   schedule:
-    # GitHub cron is UTC. Times below are MST (ski season); add an hour under MDT.
-    # Scheduled runs can start a few minutes (occasionally much) late.
-    - cron: "30 14 * * *" # 7:30 AM MST  main run
-    - cron: "30 2 * * *"  # 7:30 PM MST  main run (02:30 UTC the next day)
-    - cron: "0 15 * * *"  # 8:00 AM MST  catch-up, only if the 7:30 run had a failure
-    - cron: "0 3 * * *"   # 8:00 PM MST  catch-up, only if the 7:30 run had a failure
-  workflow_dispatch: # "Run workflow" button for a manual run (always builds)
+    # Backup only (see above): every 3 hours at :17, builds only if the reports are stale.
+    - cron: "17 */3 * * *"
+  workflow_dispatch: # manual runs: the Apps Script, the page's Refresh button, or GitHub's
+    #                  "Run workflow" button (always builds)
+    inputs:
+      subject_suffix:
+        description: Added to the email subject, e.g. (updated)
+        required: false
+        default: ""
+      email:
+        description: Email the reports (true/false)
+        required: false
+        default: "true"
 
 permissions:
   contents: write # to commit the updated station history in data/
@@ -44,34 +53,35 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
-      - name: Decide whether to build (catch-up runs only build after a failure)
+      - name: Decide whether to build (backup schedule only builds when reports are stale)
         id: decide
         env:
-          SCHEDULE: ${{ github.event.schedule }}
+          EVENT: ${{ github.event_name }}
+          SUFFIX: ${{ inputs.subject_suffix }}
+          EMAIL: ${{ inputs.email }}
           STATUS_URL: https://jmstrnthl.github.io/AvyWeatherReport/status.json
         run: |
           python3 - <<'PY'
           import datetime as dt, json, os, time, urllib.request
-          catch_up = os.environ.get("SCHEDULE") in ("0 15 * * *", "0 3 * * *")
-          run, suffix, why = True, "", "main run"
-          if catch_up:
-              suffix = "(updated)"  # the script adds the space before it
+          run, why = True, "manual run"
+          suffix = os.environ.get("SUFFIX", "")  # the script adds the space before it
+          email = os.environ.get("EMAIL") or "true"
+          if os.environ.get("EVENT") == "schedule":
+              suffix = "(updated)"
               try:
                   url = f"{os.environ['STATUS_URL']}?t={int(time.time())}"
                   with urllib.request.urlopen(url, timeout=30) as r:
                       st = json.load(r)
                   age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(st["generated"])
-                  if age > dt.timedelta(hours=3):
-                      why = f"last published report is {age} old"
-                  elif st.get("complete"):
-                      run, why = False, "last run was complete"
+                  if age > dt.timedelta(hours=13):
+                      why = f"backup: last published report is {age} old"
                   else:
-                      why = "last run had failures: " + "; ".join(st.get("failed", []))
+                      run, why = False, f"backup: reports are only {age} old"
               except Exception as e:
-                  why = f"couldn't read status.json ({e})"
+                  why = f"backup: couldn't read status.json ({e})"
           print(("Building" if run else "Skipping") + f" - {why}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"run={'true' if run else 'false'}\nsuffix={suffix}\n")
+              f.write(f"run={'true' if run else 'false'}\nsuffix={suffix}\nemail={email}\n")
           PY
 
       - if: steps.decide.outputs.run == 'true'
@@ -94,7 +104,7 @@ jobs:
       - name: Build the reports, write the web page, and email them
         if: steps.decide.outputs.run == 'true'
         env:
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_TO: ${{ steps.decide.outputs.email != 'false' && secrets.EMAIL_TO || '' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SMTP_HOST: ${{ vars.SMTP_HOST || 'smtp.gmail.com' }}
@@ -103,6 +113,7 @@ jobs:
         run: >-
           python weather_report.py --publish-dir "" --site-dir _site
           --email-subject-suffix "${{ steps.decide.outputs.suffix }}"
+          --refresh-url "${{ vars.REFRESH_URL }}"
 
       # Published even if only the email failed (the page is written before emailing)
       - name: Package the web page for GitHub Pages

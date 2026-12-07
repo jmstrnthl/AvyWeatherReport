@@ -44,27 +44,58 @@ The newest reports are always at these links (updated after every scheduled run)
 
 ## How it runs
 
-### Automatically (GitHub Actions)
+### Automatically (GitHub Actions, started by Google Apps Script)
 
-`.github/workflows/daily-report.yml` runs on GitHub's servers:
+`.github/workflows/daily-report.yml` builds the reports on GitHub's servers. GitHub's own
+schedule starts runs hours late (often 7–10 hours), so a small **Google Apps Script**
+(`apps_script/Code.gs`) starts the workflow instead. GitHub starts those runs within about
+a minute.
 
-| Time (MST) | UTC | What |
-|---|---|---|
-| 7:30 AM | 14:30 | Main run: build all three reports, email them, update the links |
-| 8:00 AM | 15:00 | Catch-up: rebuilds only if the 7:30 run had a failed section or didn't publish |
-| 7:30 PM | 02:30 | Main run |
-| 8:00 PM | 03:00 | Catch-up |
+| When (Mountain time) | What |
+|---|---|
+| Just after 7:30 AM and 7:30 PM | The script starts a run if that slot's reports aren't published yet (checks every 10 minutes; tries again after an hour, up to 3 times) |
+| 20 minutes after a run with a failed section | One retry (email subject gets `(updated)`) |
+| Anytime, from the web page | **Refresh now** button, shown when the reports are more than 7 hours old; updates the website (no email) |
+| Every 3 hours (GitHub schedule) | Backup only: builds if nothing was published for more than 13 hours, otherwise stops within seconds |
 
-GitHub schedules are in UTC, so under daylight saving (MDT) every run is an hour later in
-local time. Scheduled runs can also start a few minutes late. Use **Actions → Daily weather
-report → Run workflow** for a manual run (manual runs always build).
+Use **Actions → Daily weather report → Run workflow** for a manual run (it always builds
+and emails; the `email` and `subject_suffix` inputs change that).
 
 Each run:
-- emails the PDFs with the subject `YYYYMMDD Utah Avy Weather Report` (catch-up runs add
+- emails the PDFs with the subject `YYYYMMDD Utah Avy Weather Report` (retries add
   `(updated)`);
 - publishes the PDFs, `index.html` and `status.json` to GitHub Pages;
 - commits new station readings and satellite sky data to `data/` ("Update station
   history"), so pull before working locally: `git pull`.
+
+#### Setting up the Apps Script (once)
+
+1. **GitHub token.** github.com → your picture → **Settings → Developer settings →
+   Personal access tokens → Fine-grained tokens → Generate new token**.
+   - Name: `avy-report-scheduler`; expiration: the longest offered (set a reminder to renew).
+   - Repository access: **Only select repositories** → `AvyWeatherReport`.
+   - Permissions → Repository permissions → **Actions: Read and write** (nothing else).
+   - Generate, and copy the token (it is shown once).
+2. **Script.** Go to <https://script.google.com> → **New project**, name it
+   `Avy report scheduler`, replace the editor's contents with `apps_script/Code.gs`, and
+   save.
+3. **Token in the script's settings.** Project Settings (gear icon) → **Script properties →
+   Add script property**: name `GITHUB_TOKEN`, value the token → **Save script properties**.
+4. **Check.** Back in the editor, choose `checkSetup` in the function menu → **Run**. Google
+   asks for permission the first time: **Review permissions** → your account → **Advanced →
+   Go to Avy report scheduler** (it is your own script) → **Allow**. The log should say
+   `token works`.
+5. **Timer.** Choose `installTrigger` → **Run** (adds the every-10-minutes check).
+6. **Button.** **Deploy → New deployment** → type **Web app**; Execute as **Me**; Who has
+   access **Anyone** → **Deploy**, and copy the **Web app URL**.
+7. **Tell GitHub the button's address.** Repository **Settings → Secrets and variables →
+   Actions → Variables → New repository variable**: name `REFRESH_URL`, value the Web app URL.
+   The button appears on the page from the next run on.
+
+After editing `Code.gs` later, paste it in again and use **Deploy → Manage deployments →
+Edit → Version: New version** so the button uses the new code (the URL stays the same).
+The script's settings at the top of `Code.gs` (report times, the 7-hour refresh limit,
+whether the button sends email) can be changed there.
 
 **Repository secrets** (Settings → Secrets and variables → Actions):
 
@@ -76,7 +107,8 @@ Each run:
 | `SYNOPTIC_TOKEN` | optional; fallback source for station data |
 
 Optional repository variables `SMTP_HOST` and `SMTP_PORT` for a non-Gmail sender
-(defaults `smtp.gmail.com`, `465`).
+(defaults `smtp.gmail.com`, `465`), and `REFRESH_URL` (the Apps Script web app, for the
+page's Refresh button).
 
 ### Locally
 
@@ -109,6 +141,7 @@ python weather_report.py [options]
 | `--stid "NAME=ID"` | Override a station's ID, e.g. `--stid "ALTA - BASE=ATB"` (repeatable) |
 | `--season` | Build **season history reports** instead of the daily reports (see below) |
 | `--season-start MM-DD` | Season start for `--season` and `--sky-backfill` (default `10-23`; the most recent one is used) |
+| `--refresh-url URL` | With `--site-dir`: the Apps Script web app behind the page's Refresh button (or env `REFRESH_URL`) |
 | `--sky-units pct\|wm2` | Sky panel sunlight line: `pct` = % of a clear-sky day (default), `wm2` = W/m² (30-day: daylight average; 24-hour: hourly) |
 | `--sky-backfill` | Download any missing GOES-18 sky hours back to the season start into `data/goes_sky.csv`, then exit (once per season; ~15–30 min) |
 

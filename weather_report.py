@@ -2670,6 +2670,9 @@ def main(argv=None):
                          "(NCEI, station history, avalanches) from the saved station data")
     ap.add_argument("--season-start", default="10-23",
                     help="season start as MM-DD (default 10-23); the most recent one is used")
+    ap.add_argument("--refresh-url", default=os.environ.get("REFRESH_URL", ""),
+                    help="web address of the Google Apps Script (apps_script/Code.gs); with "
+                         "--site-dir, the page gets a Refresh button when reports are stale")
     ap.add_argument("--sky-units", choices=["pct", "wm2"], default="pct",
                     help="Sky panel sunlight line: pct = %% of clear sky (default), "
                          "wm2 = W/m2 (daily: daylight average; 24 h: hourly)")
@@ -2713,7 +2716,7 @@ def main(argv=None):
               if not st.startswith("ok")]
     print("All sections ok" if complete else "Sections that failed: " + "; ".join(failed))
     if args.site_dir:
-        build_site(outputs, args.site_dir, now)
+        build_site(outputs, args.site_dir, now, args.refresh_url)
         with open(os.path.join(args.site_dir, "status.json"), "w", encoding="utf-8") as f:
             json.dump({"generated": now.isoformat(), "complete": complete, "failed": failed,
                        "sections": {k: dict(sts) for k, sts in statuses.items()}}, f, indent=1)
@@ -2722,9 +2725,14 @@ def main(argv=None):
     return outputs
 
 
-def build_site(pdfs: list[str], site_dir: str, now: dt.datetime):
+REFRESH_AFTER_HOURS = 7  # the page's "Refresh now" button shows when reports are older
+
+
+def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: str = ""):
     """Copy each report to a fixed name (alta.pdf, pc.pdf) and write index.html linking
-    them, so a bookmarked link always gets the newest report."""
+    them, so a bookmarked link always gets the newest report. refresh_url: the Google
+    Apps Script web app (apps_script/Code.gs); when set, the page shows a "Refresh now"
+    button once the reports are more than REFRESH_AFTER_HOURS old."""
     import html as htmlmod
 
     os.makedirs(site_dir, exist_ok=True)
@@ -2742,6 +2750,36 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime):
                     f'<span class="t">{htmlmod.escape(title)}</span>'
                     f'<span class="s">{name} · {kb:,} KB</span></a>')
     stamp = f"{now:%A, %B %d %Y at %H:%M %Z}".replace(" 0", " ")
+    refresh_html = ""
+    if refresh_url:
+        refresh_html = f"""<div id="stale">
+    <p id="age"></p>
+    <button id="refresh" type="button">Refresh now</button>
+    <div id="msg"></div>
+  </div>
+  <script>
+  (function () {{
+    var generated = new Date({json.dumps(now.isoformat())});
+    var url = {json.dumps(refresh_url)};
+    var hours = (Date.now() - generated.getTime()) / 3600000;
+    if (hours < {REFRESH_AFTER_HOURS}) return;
+    var box = document.getElementById("stale"), btn = document.getElementById("refresh"),
+        msg = document.getElementById("msg");
+    document.getElementById("age").textContent =
+      "These reports are " + Math.floor(hours) + " hours old.";
+    box.style.display = "block";
+    btn.addEventListener("click", function () {{
+      btn.disabled = true;
+      msg.textContent = "Starting...";
+      fetch(url + "?action=refresh")
+        .then(function (r) {{ return r.json(); }})
+        .then(function (d) {{ msg.textContent = d.message ||
+          "Refresh requested. Reload this page in about 10 minutes."; }})
+        .catch(function () {{ btn.disabled = false;
+          msg.textContent = "Couldn't reach the refresh service. Try again in a minute."; }});
+    }});
+  }})();
+  </script>"""
     page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -2766,12 +2804,20 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime):
   .t {{ font-weight:600; font-size:1.05rem; }}
   .s {{ color:var(--muted); font-size:.85rem; }}
   footer {{ color:var(--muted); font-size:.8rem; margin-top:28px; }}
+  #stale {{ display:none; margin:0 0 20px; padding:14px 16px; border-radius:8px;
+           background:var(--card); border:1px solid var(--line); }}
+  #stale p {{ margin:0 0 10px; }}
+  #stale button {{ font:inherit; font-weight:600; padding:8px 16px; border-radius:6px;
+                  border:0; background:var(--accent); color:#fff; cursor:pointer; }}
+  #stale button:disabled {{ opacity:.6; cursor:default; }}
+  #msg {{ color:var(--muted); font-size:.9rem; margin-top:10px; }}
 </style>
 </head>
 <body>
 <main>
   <h1>Utah Avy Weather Reports</h1>
   <p class="when">Generated {htmlmod.escape(stamp)}</p>
+  {refresh_html}
   {"".join(rows)}
   <footer>Updated twice a day (about 7:30 AM and 7:30 PM Mountain time). Sources: Utah Avalanche
   Center, NWS Salt Lake City, University of Utah, NCEI and weather.gov station observations.</footer>

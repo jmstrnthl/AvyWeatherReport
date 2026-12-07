@@ -1,0 +1,181 @@
+/**
+ * Utah Avy Weather Report: reliable scheduler + "Refresh now" button for the GitHub workflow.
+ *
+ * GitHub's own schedule runs hours late, so this Google Apps Script starts the workflow
+ * instead (a manual "workflow_dispatch" run, which GitHub starts within about a minute).
+ *
+ *   tick()   runs every 10 minutes (time trigger). After each report time (7:30 AM and
+ *            7:30 PM Mountain) it starts a run if that slot's reports aren't published
+ *            yet, and retries once if the run had a failed section.
+ *   doGet()  the web app behind the report page's "Refresh now" button. It starts a run
+ *            only if the published reports are more than REFRESH_AFTER_HOURS old, so the
+ *            button can't be used to spam runs.
+ *
+ * Setup (once): see "Reliable schedule and Refresh button" in the repository README.
+ * The GitHub token is kept in Project Settings > Script properties as GITHUB_TOKEN,
+ * never in this file.
+ */
+
+const REPO = 'jmstrnthl/AvyWeatherReport';
+const WORKFLOW = 'daily-report.yml';
+const BRANCH = 'main';
+const STATUS_URL = 'https://jmstrnthl.github.io/AvyWeatherReport/status.json';
+const TZ = 'America/Denver';
+const SLOTS = [[7, 30], [19, 30]];   // report times, Mountain time (hour, minute)
+const RETRY_AFTER_MIN = 60;          // start the slot's run again if nothing new after this
+                                     // (a run with a failed section is retried once, 20 min later)
+const MAX_TRIES_PER_SLOT = 3;        // ...at most this many times per slot
+const REFRESH_AFTER_HOURS = 7;       // the button only works when reports are older than this
+const BUTTON_COOLDOWN_MIN = 30;      // and at most once per this many minutes
+const BUTTON_SENDS_EMAIL = false;    // button runs update the website; set true to email too
+
+
+// ------------------------------------------------------------------ scheduler
+function tick() {
+  const now = new Date();
+  const slot = latestSlot_(now);
+  const props = PropertiesService.getScriptProperties();
+  const key = 'slot ' + slot.toISOString();
+  const state = JSON.parse(props.getProperty(key) || '{"tries":0,"retried":false,"last":0}');
+
+  const st = readStatus_();
+  const generated = st ? new Date(st.generated) : null;
+  const fresh = generated && generated >= slot;
+
+  if (fresh && st.complete) return;                       // this slot is done
+  if (runActive_()) return;                               // a run is going; wait for it
+
+  if (!fresh) {
+    const sinceLast = (now - state.last) / 60000;
+    if (state.tries >= MAX_TRIES_PER_SLOT || (state.tries > 0 && sinceLast < RETRY_AFTER_MIN)) return;
+    dispatch_({ subject_suffix: state.tries ? '(updated)' : '', email: 'true' });
+    state.tries += 1; state.last = now.getTime();
+  } else if (!state.retried && (now - generated) / 60000 >= 20) {  // published, but a section failed
+    dispatch_({ subject_suffix: '(updated)', email: 'true' });
+    state.retried = true; state.last = now.getTime();
+  } else {
+    return;
+  }
+  props.setProperty(key, JSON.stringify(state));
+  cleanup_(props, slot);
+}
+
+// Most recent report time at or before `now` (Mountain time, DST-aware).
+function latestSlot_(now) {
+  let best = null;
+  for (let d = 0; d <= 1; d++) {
+    const day = new Date(now.getTime() - d * 86400000);
+    const ymd = Utilities.formatDate(day, TZ, 'yyyy-MM-dd');
+    for (const [h, m] of SLOTS) {
+      const t = mountainTime_(ymd, h, m);
+      if (t <= now && (!best || t > best)) best = t;
+    }
+  }
+  return best;
+}
+
+function mountainTime_(ymd, h, m) {
+  const guess = new Date(ymd + 'T' + pad_(h) + ':' + pad_(m) + ':00Z');
+  const off = Utilities.formatDate(guess, TZ, 'XXX');      // e.g. -07:00
+  return new Date(ymd + 'T' + pad_(h) + ':' + pad_(m) + ':00' + off);
+}
+
+function pad_(n) { return (n < 10 ? '0' : '') + n; }
+
+function cleanup_(props, keep) {   // forget slots older than two days
+  const cutoff = keep.getTime() - 2 * 86400000;
+  for (const k of props.getKeys()) {
+    if (k.indexOf('slot ') === 0 && new Date(k.slice(5)).getTime() < cutoff) props.deleteProperty(k);
+  }
+}
+
+
+// ------------------------------------------------------------------ refresh button
+function doGet(e) {
+  const action = (e && e.parameter && e.parameter.action) || 'status';
+  const st = readStatus_();
+  const ageH = st ? (Date.now() - new Date(st.generated).getTime()) / 3600000 : null;
+  const out = { age_hours: ageH === null ? null : Math.round(ageH * 10) / 10,
+                refresh_after_hours: REFRESH_AFTER_HOURS };
+
+  if (action === 'refresh') {
+    const props = PropertiesService.getScriptProperties();
+    const lastPress = Number(props.getProperty('button last') || 0);
+    if (ageH !== null && ageH < REFRESH_AFTER_HOURS) {
+      out.started = false; out.message = 'Reports are up to date.';
+    } else if (runActive_()) {
+      out.started = false; out.message = 'A refresh is already running. Check back in about 10 minutes.';
+    } else if ((Date.now() - lastPress) / 60000 < BUTTON_COOLDOWN_MIN) {
+      out.started = false; out.message = 'A refresh was just started. Check back in about 10 minutes.';
+    } else {
+      dispatch_({ subject_suffix: '(updated)', email: BUTTON_SENDS_EMAIL ? 'true' : 'false' });
+      props.setProperty('button last', String(Date.now()));
+      out.started = true; out.message = 'Refresh started. New reports in about 10 minutes.';
+    }
+  }
+  return ContentService.createTextOutput(JSON.stringify(out))
+      .setMimeType(ContentService.MimeType.JSON);
+}
+
+
+// ------------------------------------------------------------------ GitHub + status helpers
+function readStatus_() {
+  try {
+    const r = UrlFetchApp.fetch(STATUS_URL + '?t=' + Date.now(), { muteHttpExceptions: true });
+    return r.getResponseCode() === 200 ? JSON.parse(r.getContentText()) : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function github_(path, method, body) {
+  const token = PropertiesService.getScriptProperties().getProperty('GITHUB_TOKEN');
+  if (!token) throw new Error('Set GITHUB_TOKEN in Project Settings > Script properties');
+  const opts = {
+    method: method || 'get',
+    headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
+               'X-GitHub-Api-Version': '2022-11-28' },
+    muteHttpExceptions: true,
+  };
+  if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
+  return UrlFetchApp.fetch('https://api.github.com/repos/' + REPO + path, opts);
+}
+
+function runActive_() {
+  for (const status of ['queued', 'in_progress']) {
+    const r = github_('/actions/workflows/' + WORKFLOW + '/runs?per_page=1&status=' + status);
+    if (r.getResponseCode() === 200 && JSON.parse(r.getContentText()).total_count > 0) return true;
+  }
+  return false;
+}
+
+function dispatch_(inputs) {
+  const r = github_('/actions/workflows/' + WORKFLOW + '/dispatches', 'post',
+                    { ref: BRANCH, inputs: inputs });
+  if (r.getResponseCode() !== 204) {
+    throw new Error('GitHub refused the run (' + r.getResponseCode() + '): ' + r.getContentText());
+  }
+  console.log('Started a run: ' + JSON.stringify(inputs));
+}
+
+
+// ------------------------------------------------------------------ setup helpers
+/** Run once from the editor: adds the every-10-minutes trigger for tick(). */
+function installTrigger() {
+  for (const t of ScriptApp.getProjectTriggers()) {
+    if (t.getHandlerFunction() === 'tick') ScriptApp.deleteTrigger(t);
+  }
+  ScriptApp.newTrigger('tick').timeBased().everyMinutes(10).create();
+  console.log('tick() will run every 10 minutes');
+}
+
+/** Run from the editor to check the token and settings without starting anything. */
+function checkSetup() {
+  const st = readStatus_();
+  console.log('status.json: ' + (st ? 'generated ' + st.generated + ', complete ' + st.complete : 'not readable'));
+  const r = github_('/actions/workflows/' + WORKFLOW);
+  console.log('GitHub workflow lookup: HTTP ' + r.getResponseCode()
+              + (r.getResponseCode() === 200 ? ' (token works)' : ' ' + r.getContentText()));
+  console.log('Run in progress: ' + runActive_());
+  console.log('Latest report slot: ' + latestSlot_(new Date()));
+}

@@ -6,7 +6,7 @@ Wasatch, twice a day, and publishes them by email and at fixed web links.
 | Report | File | Forecast points | History stations |
 |---|---|---|---|
 | **Alta & Little Cottonwood** | `alta_weather_report_YYYYMMDD_HHMM.pdf` | Alta Base, Alta-Collins Top, Mount Superior | ALTA - BASE, COLLINS, TOP OF COLLINS, MOUNT BALDY, LCC - CARDIFF PEAK |
-| **Park City & Deer Valley** | `pc_weather_report_YYYYMMDD_HHMM.pdf` | PC Base, PC Jupiter | DV - BURNS, DV - EMPIRE PEAK |
+| **Park City & Deer Valley** | `pc_weather_report_YYYYMMDD_HHMM.pdf` | PC Base, PC Jupiter | PC - SUMMIT, PC - JUPITER, DV - BURNS, DV - EMPIRE PEAK |
 | **Big Cottonwood Canyon** | `bcc_weather_report_YYYYMMDD_HHMM.pdf` | Spruces, Kessler, Flagstaff | SPRUCES, REYNOLDS PEAK, SOLITUDE HONEYCOMB PEAK |
 
 ## Latest reports

@@ -162,7 +162,10 @@ SITES = {
         points=[Point("PC Base", 6697, 40.6461, -111.498),
                 Point("PC Jupiter", 9406, 40.613, -111.54)],
         plume_station="PKC", plume_name="PCMR Summit",
-        stations=[("DV - BURNS", 7333, "DVE"),
+        # Park City stations first, then Deer Valley
+        stations=[("PC - SUMMIT", 9300, "PCT"),
+                  ("PC - JUPITER", 10015, "PKC"),
+                  ("DV - BURNS", 7333, "DVE"),
                   ("DV - EMPIRE PEAK", 9570, "EMPUT")],
         history_label="Park City / Deer Valley stations",
         ncei_ghcnd="USC00426644",   # PARK CITY co-op, 6,900 ft
@@ -2058,8 +2061,17 @@ class RangeFile(io.RawIOBase):
         return n
 
 
+# Known station coordinates (lat, lon); others are looked up in the NWS API
+STATION_LATLON = {
+    "PKC": (40.60934, -111.55298),   # PC - JUPITER
+    "PCT": (40.625, -111.530),       # PC - SUMMIT
+}
+
+
 def _station_latlon(stid: str) -> tuple[float, float]:
-    """Station coordinates from the NWS API (api.weather.gov/stations/<id>)."""
+    """Station coordinates: STATION_LATLON, else the NWS API (api.weather.gov/stations/<id>)."""
+    if stid in STATION_LATLON:
+        return STATION_LATLON[stid]
     js = get(f"{NWS_API}/stations/{stid}", headers=NWS_API_HEADERS).json()
     lon, lat = js["geometry"]["coordinates"][:2]
     return lat, lon

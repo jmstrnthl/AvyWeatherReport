@@ -1063,20 +1063,42 @@ def point_forecast_section(rep: Report, pt: Point, section: str):
     return "ok" if source == "forecast.weather.gov" else f"ok ({source})"
 
 
+def wind_dir_glyphs(ax, times, dirs, y: float = 0.9, size: float = 70):
+    """Wind direction as small compass glyphs along the top of `ax` (y in axes fraction):
+    a thin circle with a shaded 45-degree wedge pointing toward where the wind comes from
+    (north up, like the wind rose). Calm or missing directions are left blank."""
+    from matplotlib.markers import MarkerStyle
+    from matplotlib.path import Path
+
+    tr = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+    for t, d in zip(times, dirs):
+        b = COMPASS.get(d.strip().upper()) if isinstance(d, str) else None
+        if b is None:
+            continue
+        a1 = (90 - b - 22.5) % 360  # compass bearing (clockwise from N) -> math angle
+        wedge = MarkerStyle(Path.wedge(a1, a1 + 45))
+        ax.scatter([t], [y], transform=tr, marker="o", s=size, facecolors="none",
+                   edgecolors="#9aa4ad", linewidths=0.6, zorder=6, clip_on=False)
+        ax.scatter([t], [y], transform=tr, marker=wedge, s=size, color=C_MEAN, alpha=0.75,
+                   linewidths=0, zorder=7, clip_on=False)
+
+
 def forecast_charts_page(rep: Report, fc: pd.DataFrame, title: str, where: str, section: str):
-    # left column: the whole 7-day forecast; right column: the next 24 hours in detail
+    # left column: the next 24 hours in detail; right column: the whole 7-day forecast
     fig = plt.figure(figsize=PAGE)
-    gs = fig.add_gridspec(4, 2, width_ratios=[1.85, 1], height_ratios=[3, 2.4, 1.6, 2],
-                          hspace=0.22, wspace=0.13, left=0.075, right=0.975, top=0.89,
+    gs = fig.add_gridspec(4, 2, width_ratios=[1, 1.85], height_ratios=[3, 2.4, 1.6, 2],
+                          hspace=0.22, wspace=0.19, left=0.075, right=0.975, top=0.89,
                           bottom=0.315)
-    axes = [fig.add_subplot(gs[0, 0])]
-    axes += [fig.add_subplot(gs[i, 0], sharex=axes[0]) for i in range(1, 4)]
-    right = [fig.add_subplot(gs[0, 1])]
-    right += [fig.add_subplot(gs[i, 1], sharex=right[0]) for i in range(1, 4)]
+    right = [fig.add_subplot(gs[0, 0])]   # next 24 hours (left)
+    right += [fig.add_subplot(gs[i, 0], sharex=right[0]) for i in range(1, 4)]
+    axes = [fig.add_subplot(gs[0, 1])]    # 7 days (right)
+    axes += [fig.add_subplot(gs[i, 1], sharex=axes[0]) for i in range(1, 4)]
     header(fig, title,
            f"{where}  ·  {fc.index[0]:%a %b %d %H:%M} – {fc.index[-1]:%a %b %d %H:%M %Z}")
-    fig.text(0.075, 0.905, "7-day forecast", fontsize=9.5, weight="bold", va="bottom")
-    fig.text(0.685, 0.905, "Next 24 hours", fontsize=9.5, weight="bold", va="bottom")
+    fig.text(right[0].get_position().x0, 0.905, "Next 24 hours", fontsize=9.5, weight="bold",
+             va="bottom")
+    fig.text(axes[0].get_position().x0, 0.905, "7-day forecast", fontsize=9.5, weight="bold",
+             va="bottom")
     next24_charts(right, fc.iloc[:24])
     ax = axes[0]
     ax.plot(fc.index, fc.temp, color=C_WARM, lw=1.8, label="Temperature")
@@ -1092,14 +1114,12 @@ def forecast_charts_page(rep: Report, fc: pd.DataFrame, title: str, where: str, 
         ax.scatter(fc.index, fc.gust, color=C_GUST, marker="^", s=14, zorder=3)
     ymax = np.nanmax([fc.wind.max(), fc.gust.max() if has_gust else 0]) * 1.45 + 3
     ax.set_ylim(0, ymax)
-    step = max(1, len(fc) // 28)
-    for t, d in zip(fc.index[::step], fc.wdir[::step]):
-        if isinstance(d, str) and d:
-            ax.text(t, ymax * 0.97, d, fontsize=5.2, ha="center", va="top", color=C_MUTED,
-                    rotation=90)
+    step = max(1, len(fc) // 14)   # about every 12 hours
+    wind_dir_glyphs(ax, fc.index[::step], fc.wdir[::step], y=0.87, size=130)
     ax.set_ylabel("mph")
     ax.set_title("Wind (line)" + (", gusts (▲)" if has_gust else ", no gusts forecast")
-                 + ", direction (top)", loc="left", fontsize=7.5, color=C_MUTED)
+                 + ", direction (wedge points where the wind comes from)", loc="left",
+                 fontsize=7.5, color=C_MUTED)
 
     ax = axes[2]
     ax.bar(fc.index, fc["pop"], width=1 / 24, color=C_COOL, alpha=0.6, label="Precip. potential")
@@ -1174,12 +1194,10 @@ def next24_charts(axes, fc: pd.DataFrame):
         ax.scatter(t, fc.gust, color=C_GUST, marker="^", s=12, zorder=3)
     ymax = np.nanmax([fc.wind.max(), fc.gust.max() if has_gust else 0, 4]) * 1.6 + 2
     ax.set_ylim(0, ymax)
-    for x, v, d in zip(t[::2], fc.wind[::2], fc.wdir[::2]):
+    for x, v in zip(t[::2], fc.wind[::2]):
         if np.isfinite(v):
             ax.text(x, v + ymax * 0.04, f"{v:.0f}", va="bottom", **lbl)
-        if isinstance(d, str) and d:
-            ax.text(x, ymax * 0.97, d, fontsize=4.8, ha="center", va="top", color=C_MUTED,
-                    rotation=90)
+    wind_dir_glyphs(ax, t[::2], fc.wdir[::2], y=0.86, size=110)
     ax.set_title("mph" + (", gusts ▲" if has_gust else ""), loc="left", fontsize=7,
                  color=C_MUTED)
 

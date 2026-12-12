@@ -25,9 +25,11 @@ The newest reports are always at these links (updated after every scheduled run)
 2. **Avalanche forecast** – the Utah Avalanche Center (UAC) Salt Lake forecast: danger rose,
    forecast text, and each avalanche problem with its location rose.
 3. **NWS Area Forecast Discussion** – Salt Lake City.
-4. **NWS point forecasts** (one page per point) – 7-day hourly charts (temperature, wind,
-   precipitation chance, sky cover), a next-24-hours column with the steepest forecast warming
-   marked, and a daily summary table.
+4. **NWS point forecasts** (one page per point) – a next-24-hours column on the left (with the
+   steepest forecast warming marked) beside 7-day hourly charts (temperature, wind,
+   precipitation chance, sky cover), and a daily summary table. Wind direction is drawn as
+   small compass glyphs: the shaded wedge points where the wind comes from (north up). Gusts
+   are shown when the forecast table includes them.
 5. **Ensemble plumes** – University of Utah GEFS-downscaled "Utah Snow Ensemble" plume and the
    RRFS hourly snow ensemble plume for the area's plume site.
 6. **NCEI co-op page** – daily high/low, snowfall and snow depth from the area's NCEI co-op

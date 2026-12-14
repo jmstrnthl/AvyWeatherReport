@@ -1066,13 +1066,17 @@ def point_forecast_section(rep: Report, pt: Point, section: str):
 def wind_dir_glyphs(ax, times, dirs, y: float = 0.9, size: float = 70):
     """Wind direction as small compass glyphs along the top of `ax` (y in axes fraction):
     a thin circle with a shaded 45-degree wedge pointing toward where the wind comes from
-    (north up, like the wind rose). Calm or missing directions are left blank."""
+    (north up, like the wind rose). `dirs` are compass names (N, NNE, ...) or degrees.
+    Calm or missing directions are left blank."""
     from matplotlib.markers import MarkerStyle
     from matplotlib.path import Path
 
     tr = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
     for t, d in zip(times, dirs):
-        b = COMPASS.get(d.strip().upper()) if isinstance(d, str) else None
+        if isinstance(d, str):
+            b = COMPASS.get(d.strip().upper())
+        else:
+            b = float(d) if d is not None and np.isfinite(d) else None
         if b is None:
             continue
         a1 = (90 - b - 22.5) % 360  # compass bearing (clockwise from N) -> math angle
@@ -1816,9 +1820,14 @@ def recent_wind_chart(ax, obs: pd.DataFrame, hours: int = 24):
     ax.plot(r.index, r.wind, color=C_WIND, lw=1.6, label="Wind")
     if r.gust.notna().any():
         ax.plot(r.index, r.gust, color=C_GUST, lw=1.4, alpha=0.55, label="Gust", zorder=3)
-    ax.set_ylim(0, np.nanmax([r.wind.max(), r.gust.max(), 5]) * 1.3)
+    # headroom on top for a row of direction wedges (every 2 hours; calm hours blank)
+    ax.set_ylim(0, np.nanmax([r.wind.max(), r.gust.max(), 5]) * 1.75)
+    if "wdir" in r:
+        d = r["wdir"].where(r["wind"] > 0)
+        every2 = d[d.index.hour % 2 == 0]
+        wind_dir_glyphs(ax, every2.index, every2.to_numpy(float), y=0.88, size=60)
     ax.set_ylabel("mph")
-    ax.legend(loc="upper left", fontsize=6.5, frameon=False, ncol=2)
+    ax.legend(loc="upper left", bbox_to_anchor=(0, 0.8), fontsize=6.5, frameon=False, ncol=2)
 
 
 def hour_axis(ax):

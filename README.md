@@ -39,7 +39,8 @@ The newest reports are always at these links (updated after every scheduled run)
    colored by the day's steepest 2-hour warming), wind speed, a **Sky** panel (GOES-18 satellite,
    30 days: cloud thickness as optical depth τ, and sunlight reaching the ground as % of a
    clear-sky day with the daily total in kWh/m²), wind direction, and the last 24 hours of
-   temperature, wind and gusts, sky, and a wind rose.
+   temperature, wind and gusts (with a direction wedge every 2 hours, like the forecast pages),
+   sky, and a wind rose.
 8. **Avalanches past 7 days** – UAC avalanches in the Salt Lake region by aspect and elevation,
    each avalanche colored by problem and faded by age, plus counts by type, problem, weak layer
    and trigger.

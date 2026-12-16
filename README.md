@@ -6,7 +6,7 @@ Wasatch, twice a day, and publishes them by email and at fixed web links.
 | Report | File | Forecast points | History stations |
 |---|---|---|---|
 | **Alta & Little Cottonwood** | `alta_weather_report_YYYYMMDD_HHMM.pdf` | Alta Base, Alta-Collins Top, Mount Superior | ALTA - BASE, COLLINS, TOP OF COLLINS, MOUNT BALDY, LCC - CARDIFF PEAK |
-| **Park City & Deer Valley** | `pc_weather_report_YYYYMMDD_HHMM.pdf` | PC Base, PC Jupiter | PC - SUMMIT, PC - JUPITER, CV - TOMBSTONE, CV - DAYBREAK, CV - 9990, DV - BURNS, DV - EMPIRE PEAK |
+| **Park City & Deer Valley** | `pc_weather_report_YYYYMMDD_HHMM.pdf` | PC Base, PC Summit, PC Jupiter (at the PC - SUMMIT and PC - JUPITER stations) | PC - SUMMIT, PC - JUPITER, CV - TOMBSTONE, CV - DAYBREAK, CV - 9990, DV - BURNS, DV - EMPIRE PEAK |
 | **Big Cottonwood Canyon** | `bcc_weather_report_YYYYMMDD_HHMM.pdf` | Spruces, Kessler, Flagstaff | SPRUCES, REYNOLDS PEAK, SOLITUDE HONEYCOMB PEAK |
 
 ## Latest reports
@@ -234,8 +234,16 @@ readings GitHub has collected.
   together they form one continuous hourly record. Where two slots share an hour (8 AM,
   8 PM) the newer forecast replaces the older one. Each slot is saved once, by the first run
   in its window (7:30 AM–noon, 7:30 PM–midnight Mountain; a retry counts, later runs and
-  Refresh-button runs don't). One row per forecast hour: `slot` (e.g. `2026-12-17 AM`),
-  `issued`, `site`, `point`, `elev_ft`, `source`, `valid`, `lead_h` (hours ahead), then the
+  Refresh-button runs don't). For Park City the archive also saves the forecast for each
+  history station's own NWS grid cell (the three CV stations, DV - BURNS, DV - EMPIRE PEAK;
+  no report pages), so forecast and observed wind can be compared station by station. The
+  PC Summit and PC Jupiter report forecasts are already at those stations, so they're saved
+  once, under the report point with the station's ID. Turn it on for another area with
+  `archive_station_forecasts=True` in its `Site(...)`; a forecast point placed at a station
+  gets `stid="<ID>"`. One row per forecast hour: `slot` (e.g. `2026-12-17 AM`), `issued`,
+  `site`, `point`, `stid` (the station ID when the forecast is at a station, else blank),
+  `lat`, `lon`, `elev_ft`, `source`, `valid`,
+  `lead_h` (hours ahead), then the
   forecast values (temp, dew point, wind chill °F; wind, gust mph; wind direction; sky cover,
   precipitation chance, humidity %; rain/snow/thunder/freezing rain/sleet chance words).
   Kept 400 days. Not shown in the reports yet; it's for comparing forecasts with what the

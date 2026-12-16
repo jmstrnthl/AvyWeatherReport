@@ -121,6 +121,7 @@ class Point:
     elev: int
     lat: float
     lon: float
+    stid: str = ""  # set when the point is at a history station (forecast archive key)
 
     @property
     def url(self) -> str:
@@ -140,6 +141,9 @@ class Site:
     history_label: str
     ncei_ghcnd: str | None = None  # NCEI co-op station (GHCN-Daily ID) for the NCEI page
     snow_station: tuple | None = None  # (name, elev ft, ID) whose snow joins the NCEI page
+    # also archive the NWS forecast for each station's own grid cell (no report pages), to
+    # compare forecast with observed wind station by station
+    archive_station_forecasts: bool = False
 
 
 SITES = {
@@ -159,8 +163,11 @@ SITES = {
         snow_station=("ALTA - COLLINS", 9662, "CLN")),
     "pc": Site(
         key="pc", title="Park City & Deer Valley", file_prefix="pc_weather_report",
+        # Summit and Jupiter forecasts are at those weather stations (each in its own
+        # NWS grid cell), so the forecast compares directly with the station's readings
         points=[Point("PC Base", 6697, 40.6461, -111.498),
-                Point("PC Jupiter", 9406, 40.613, -111.54)],
+                Point("PC Summit", 9300, 40.625, -111.530, stid="PCT"),
+                Point("PC Jupiter", 10015, 40.60934, -111.55298, stid="PKC")],
         plume_station="PKC", plume_name="PCMR Summit",
         # Park City stations first, then Deer Valley
         stations=[("PC - SUMMIT", 9300, "PCT"),
@@ -170,6 +177,7 @@ SITES = {
                   ("CV - 9990", 9990, "PCM04"),
                   ("DV - BURNS", 7333, "DVE"),
                   ("DV - EMPIRE PEAK", 9570, "EMPUT")],
+        archive_station_forecasts=True,
         history_label="Park City / Deer Valley stations",
         ncei_ghcnd="USC00426644",   # PARK CITY co-op, 6,900 ft
         snow_station=("DV - BURNS", 7333, "DVE")),
@@ -1072,20 +1080,34 @@ FC_COLS = ["temp", "dewpt", "chill", "wind", "gust", "wdir", "sky", "pop", "rh",
            "rain", "snow", "thunder", "freezing_rain", "sleet"]
 
 
+def _fc_slot(issued: dt.datetime):
+    """(slot, slot id) for a run at `issued`, or None outside the slot windows."""
+    slot = next((s for s in FC_SLOTS if s[1] <= issued.time() <= s[2]), None)
+    return (slot, f"{issued:%Y-%m-%d} {slot[0]}") if slot else None
+
+
+def _fc_archive() -> pd.DataFrame:
+    return pd.read_csv(FC_ARCHIVE, dtype=str) if os.path.exists(FC_ARCHIVE) else pd.DataFrame()
+
+
+def _fc_saved(old: pd.DataFrame, site_key: str, label: str, slot_id: str) -> bool:
+    return not old.empty and ((old["site"] == site_key) & (old["point"] == label)
+                              & (old["slot"] == slot_id)).any()
+
+
 def save_forecast_slot(site_key: str, pt: Point, fc: pd.DataFrame, source: str,
-                       issued: dt.datetime):
+                       issued: dt.datetime, stid: str = ""):
     """Save this run's forecast for `pt` to data/forecast_archive.csv if the run falls in
     a slot window (see FC_SLOTS) and the slot isn't saved yet. One row per forecast hour;
-    times are Mountain local with UTC offset."""
-    slot = next((s for s in FC_SLOTS if s[1] <= issued.time() <= s[2]), None)
-    if slot is None:
+    times are Mountain local with UTC offset. `stid` marks a station's own grid cell."""
+    found = _fc_slot(issued)
+    if found is None:
         return
-    name, _, _, first_hour = slot
-    slot_id = f"{issued:%Y-%m-%d} {name}"
-    old = pd.read_csv(FC_ARCHIVE, dtype=str) if os.path.exists(FC_ARCHIVE) else pd.DataFrame()
-    mine = ((old["site"] == site_key) & (old["point"] == pt.label)) if not old.empty else None
-    if mine is not None and (mine & (old["slot"] == slot_id)).any():
+    (name, _, _, first_hour), slot_id = found
+    old = _fc_archive()
+    if _fc_saved(old, site_key, pt.label, slot_id):
         return  # this slot is already saved
+    mine = ((old["site"] == site_key) & (old["point"] == pt.label)) if not old.empty else None
     start = pd.Timestamp(dt.datetime.combine(issued.date(), first_hour, TZ))
     hours = pd.date_range(start, periods=FC_SLOT_HOURS, freq="h")
     got = fc.reindex(columns=FC_COLS)
@@ -1097,7 +1119,8 @@ def save_forecast_slot(site_key: str, pt: Point, fc: pd.DataFrame, source: str,
                              for t in new.index])
     new.insert(0, "valid", [t.isoformat() for t in new.index])
     for k, v in reversed([("slot", slot_id), ("issued", issued.isoformat(timespec="minutes")),
-                          ("site", site_key), ("point", pt.label), ("elev_ft", pt.elev),
+                          ("site", site_key), ("point", pt.label), ("stid", stid),
+                          ("lat", pt.lat), ("lon", pt.lon), ("elev_ft", pt.elev),
                           ("source", source)]):
         new.insert(0, k, v)
     new = new.reset_index(drop=True).astype(str).replace("nan", "")
@@ -1113,11 +1136,34 @@ def save_forecast_slot(site_key: str, pt: Point, fc: pd.DataFrame, source: str,
           flush=True)
 
 
+def archive_station_forecasts(site: Site, overrides: dict[str, str], issued: dt.datetime):
+    """For sites with archive_station_forecasts: save the NWS forecast for each station's
+    own grid cell to the forecast archive. Runs only in a slot window, fetches only
+    stations whose slot isn't saved yet, and never affects the report."""
+    found = _fc_slot(issued)
+    if not site.archive_station_forecasts or found is None:
+        return
+    old = _fc_archive()
+    in_report = {pt.stid for pt in site.points if pt.stid}  # saved by the report already
+    for name, elev, sid in site.stations:
+        sid = overrides.get(name, sid)
+        if sid in in_report or _fc_saved(old, site.key, name, found[1]):
+            continue
+        try:
+            lat, lon = _station_latlon(sid)
+            pt = Point(name, elev, round(lat, 5), round(lon, 5))
+            fc, _, source = fetch_point_forecast(pt)
+            save_forecast_slot(site.key, pt, fc, source, issued, stid=sid)
+        except Exception as e:
+            print(f"  couldn't archive the forecast for station {name} ({sid}): {e}",
+                  file=sys.stderr)
+
+
 def point_forecast_section(rep: Report, pt: Point, section: str, site_key: str = ""):
     fc, grid_elev, source = fetch_point_forecast(pt)
     if site_key:
         try:
-            save_forecast_slot(site_key, pt, fc, source, rep.generated)
+            save_forecast_slot(site_key, pt, fc, source, rep.generated, stid=pt.stid)
         except Exception as e:  # never let the archive break the report
             print(f"  couldn't save the forecast archive for {pt.label}: {e}", file=sys.stderr)
     title = f"NWS Point Forecast — {pt.label} (elev {pt.elev:,} ft)"
@@ -2784,6 +2830,7 @@ def build_report(site: Site, args, overrides: dict[str, str], now: dt.datetime,
 
     statuses = write_report(site, sections, out, now, f"{site.title} weather report",
                             lambda rep, st: title_page(rep, site, args.days, st))
+    archive_station_forecasts(site, overrides, now)
     return out, statuses
 
 

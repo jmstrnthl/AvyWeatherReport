@@ -165,6 +165,9 @@ SITES = {
         # Park City stations first, then Deer Valley
         stations=[("PC - SUMMIT", 9300, "PCT"),
                   ("PC - JUPITER", 10015, "PKC"),
+                  ("CV - TOMBSTONE", 8927, "PCM05"),
+                  ("CV - DAYBREAK", 9240, "PCM06"),
+                  ("CV - 9990", 9990, "PCM04"),
                   ("DV - BURNS", 7333, "DVE"),
                   ("DV - EMPIRE PEAK", 9570, "EMPUT")],
         history_label="Park City / Deer Valley stations",
@@ -2537,8 +2540,9 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
     fig.text(0.06, y, "Contents", fontsize=12, weight="bold"); y -= 0.03
     page_refs = []  # filled in once the number of title pages is known
     for name, page in rep.toc:
-        fig.text(0.08, y, name, fontsize=10)
-        page_refs.append((fig.text(0.80, y, "", fontsize=10, ha="right", color=C_MUTED), page))
+        label = fig.text(0.08, y, name, fontsize=10)
+        page_refs.append((label, fig.text(0.80, y, "", fontsize=10, ha="right",
+                                          color=C_MUTED), page))
         y -= 0.024
     y -= 0.03
     fig.text(0.06, y, "Source status", fontsize=12, weight="bold"); y -= 0.03
@@ -2564,9 +2568,45 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
             fig = plt.figure(figsize=PAGE); figs.append(fig); y = 0.93
             fig.text(0.06, y, "Sources (cont.)", fontsize=12, weight="bold"); y -= 0.025
         fig.text(0.08, y, s[:115], fontsize=6.8, color=C_MUTED, family="monospace"); y -= 0.018
-    for txt, page in page_refs:
+    for label, txt, page in page_refs:
         txt.set_text(f"p. {page + len(figs)}")
+        for t in (label, txt):  # clickable; link_contents() turns these into page jumps
+            t.set_url(f"{TOC_LINK}{page + len(figs)}")
     return figs
+
+
+TOC_LINK = "#report-page-"
+
+
+def link_contents(path: str):
+    """matplotlib can only write web links, so the contents entries are written as
+    '#report-page-N' links and rewritten here into jumps to page N of the same PDF."""
+    try:
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import ArrayObject, NameObject
+    except ImportError:
+        print("pypdf not installed; contents entries won't be clickable", flush=True)
+        return
+    writer = PdfWriter(clone_from=PdfReader(path))
+    pages, changed = writer.pages, 0
+    for page in pages:
+        for ref in page.get("/Annots") or []:
+            annot = ref.get_object()
+            uri = str(annot.get("/A", {}).get("/URI", ""))
+            if not uri.startswith(TOC_LINK):
+                continue
+            n = int(uri[len(TOC_LINK):]) - 1
+            if not 0 <= n < len(pages):
+                continue
+            del annot["/A"]
+            annot[NameObject("/Dest")] = ArrayObject(
+                [pages[n].indirect_reference, NameObject("/Fit")])
+            changed += 1
+    if changed:
+        tmp = path + ".links.pdf"
+        with open(tmp, "wb") as f:
+            writer.write(f)
+        os.replace(tmp, path)
 
 
 # --------------------------------------------------------------------------- main
@@ -2602,6 +2642,7 @@ def write_report(site: Site, sections: list, out: str, now: dt.datetime, doc_tit
     toc, statuses = build(tmp)
     os.remove(tmp)
     build(out, statuses_in=statuses, toc_in=toc)
+    link_contents(out)
     print(f"Wrote {out}\n")
     return statuses
 

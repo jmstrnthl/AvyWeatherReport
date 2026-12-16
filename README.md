@@ -6,7 +6,7 @@ Wasatch, twice a day, and publishes them by email and at fixed web links.
 | Report | File | Forecast points | History stations |
 |---|---|---|---|
 | **Alta & Little Cottonwood** | `alta_weather_report_YYYYMMDD_HHMM.pdf` | Alta Base, Alta-Collins Top, Mount Superior | ALTA - BASE, COLLINS, TOP OF COLLINS, MOUNT BALDY, LCC - CARDIFF PEAK |
-| **Park City & Deer Valley** | `pc_weather_report_YYYYMMDD_HHMM.pdf` | PC Base, PC Jupiter | PC - SUMMIT, PC - JUPITER, DV - BURNS, DV - EMPIRE PEAK |
+| **Park City & Deer Valley** | `pc_weather_report_YYYYMMDD_HHMM.pdf` | PC Base, PC Jupiter | PC - SUMMIT, PC - JUPITER, CV - TOMBSTONE, CV - DAYBREAK, CV - 9990, DV - BURNS, DV - EMPIRE PEAK |
 | **Big Cottonwood Canyon** | `bcc_weather_report_YYYYMMDD_HHMM.pdf` | Spruces, Kessler, Flagstaff | SPRUCES, REYNOLDS PEAK, SOLITUDE HONEYCOMB PEAK |
 
 ## Latest reports
@@ -21,7 +21,7 @@ The newest reports are always at these links (updated after every scheduled run)
 
 ## What's in a report
 
-1. **Title page** – contents, the status of every section, and the sources used.
+1. **Title page** – contents (click an entry to jump to that section), the status of every section, and the sources used.
 2. **Avalanche forecast** – the Utah Avalanche Center (UAC) Salt Lake forecast: danger rose,
    forecast text, and each avalanche problem with its location rose.
 3. **NWS Area Forecast Discussion** – Salt Lake City.

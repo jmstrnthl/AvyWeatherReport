@@ -1056,8 +1056,70 @@ def fetch_point_forecast(pt: Point) -> tuple[pd.DataFrame, int | None, str]:
     return fc, elev, "NWS API"
 
 
-def point_forecast_section(rep: Report, pt: Point, section: str):
+# Forecast archive, kept to compare forecasts with what the stations saw. The 7:30 AM run
+# saves the forecast for 8 AM-8 PM and the 7:30 PM run for 8 PM-8 AM, 13 hours each, so
+# together they make one continuous hourly record. Where two slots share an hour (8 AM,
+# 8 PM) the newer forecast replaces the older one. Each slot is saved once per point: by
+# the first run in its window (the scheduled run, or its retry).
+FC_ARCHIVE = os.path.join(CACHE_DIR, "forecast_archive.csv")
+FC_SLOTS = [  # (name, runs from, runs until, first forecast hour) in Mountain time
+    ("AM", dt.time(7, 30), dt.time(12, 0), dt.time(8, 0)),
+    ("PM", dt.time(19, 30), dt.time(23, 59, 59), dt.time(20, 0)),
+]
+FC_SLOT_HOURS = 13
+FC_KEEP_DAYS = 400
+FC_COLS = ["temp", "dewpt", "chill", "wind", "gust", "wdir", "sky", "pop", "rh",
+           "rain", "snow", "thunder", "freezing_rain", "sleet"]
+
+
+def save_forecast_slot(site_key: str, pt: Point, fc: pd.DataFrame, source: str,
+                       issued: dt.datetime):
+    """Save this run's forecast for `pt` to data/forecast_archive.csv if the run falls in
+    a slot window (see FC_SLOTS) and the slot isn't saved yet. One row per forecast hour;
+    times are Mountain local with UTC offset."""
+    slot = next((s for s in FC_SLOTS if s[1] <= issued.time() <= s[2]), None)
+    if slot is None:
+        return
+    name, _, _, first_hour = slot
+    slot_id = f"{issued:%Y-%m-%d} {name}"
+    old = pd.read_csv(FC_ARCHIVE, dtype=str) if os.path.exists(FC_ARCHIVE) else pd.DataFrame()
+    mine = ((old["site"] == site_key) & (old["point"] == pt.label)) if not old.empty else None
+    if mine is not None and (mine & (old["slot"] == slot_id)).any():
+        return  # this slot is already saved
+    start = pd.Timestamp(dt.datetime.combine(issued.date(), first_hour, TZ))
+    hours = pd.date_range(start, periods=FC_SLOT_HOURS, freq="h")
+    got = fc.reindex(columns=FC_COLS)
+    got = got[got.index.isin(hours)]  # hours already past when a late retry ran are absent
+    if got.empty:
+        return
+    new = got.copy()
+    new.insert(0, "lead_h", [int((t - pd.Timestamp(issued).floor("h")) / pd.Timedelta(hours=1))
+                             for t in new.index])
+    new.insert(0, "valid", [t.isoformat() for t in new.index])
+    for k, v in reversed([("slot", slot_id), ("issued", issued.isoformat(timespec="minutes")),
+                          ("site", site_key), ("point", pt.label), ("elev_ft", pt.elev),
+                          ("source", source)]):
+        new.insert(0, k, v)
+    new = new.reset_index(drop=True).astype(str).replace("nan", "")
+    if mine is not None:  # the newer forecast wins for hours both slots cover
+        old = old[~(mine & old["valid"].isin(new["valid"]))]
+    out = pd.concat([old, new], ignore_index=True)
+    out["_t"] = pd.to_datetime(out["valid"], utc=True)
+    cutoff = pd.Timestamp(issued).tz_convert("UTC") - pd.Timedelta(days=FC_KEEP_DAYS)
+    out = out[out["_t"] >= cutoff].sort_values(["site", "point", "_t"]).drop(columns="_t")
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    out.to_csv(FC_ARCHIVE, index=False)
+    print(f"  saved {len(new)} forecast hours for {pt.label} ({slot_id}) to {FC_ARCHIVE}",
+          flush=True)
+
+
+def point_forecast_section(rep: Report, pt: Point, section: str, site_key: str = ""):
     fc, grid_elev, source = fetch_point_forecast(pt)
+    if site_key:
+        try:
+            save_forecast_slot(site_key, pt, fc, source, rep.generated)
+        except Exception as e:  # never let the archive break the report
+            print(f"  couldn't save the forecast archive for {pt.label}: {e}", file=sys.stderr)
     title = f"NWS Point Forecast — {pt.label} (elev {pt.elev:,} ft)"
     where = f"{pt.lat}, {pt.lon}" + (f"  ·  NWS grid elevation {grid_elev:,} ft" if grid_elev else "")
     if source != "forecast.weather.gov":
@@ -2705,7 +2767,7 @@ def build_report(site: Site, args, overrides: dict[str, str], now: dt.datetime,
     for pt in site.points:
         sections.append((f"NWS forecast: {pt.label}",
                          lambda r, pt=pt: point_forecast_section(
-                             r, pt, f"NWS forecast: {pt.label} ({pt.elev:,} ft)")))
+                             r, pt, f"NWS forecast: {pt.label} ({pt.elev:,} ft)", site.key)))
     sections.append(("Ensemble plumes (U of U)",
                      lambda r: plume_section(r, site.plume_station, site.plume_name)))
     sections.append(("RRFS hourly snow plumes (U of U)",

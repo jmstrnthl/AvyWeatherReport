@@ -229,6 +229,17 @@ readings GitHub has collected.
   `data/goes_sky.csv` for up to 400 days. Each run fills in any missing hours of the last 30
   days, so normally it downloads only the new ones; `--sky-backfill` fills the season.
   Both satellite values assume open, flat ground: they don't see canyon terrain shading.
+- **Forecast archive:** the 7:30 AM run saves the forecast for 8 AM–8 PM and the 7:30 PM run
+  for 8 PM–8 AM (13 hours each) for every forecast point to `data/forecast_archive.csv`, so
+  together they form one continuous hourly record. Where two slots share an hour (8 AM,
+  8 PM) the newer forecast replaces the older one. Each slot is saved once, by the first run
+  in its window (7:30 AM–noon, 7:30 PM–midnight Mountain; a retry counts, later runs and
+  Refresh-button runs don't). One row per forecast hour: `slot` (e.g. `2026-12-17 AM`),
+  `issued`, `site`, `point`, `elev_ft`, `source`, `valid`, `lead_h` (hours ahead), then the
+  forecast values (temp, dew point, wind chill °F; wind, gust mph; wind direction; sky cover,
+  precipitation chance, humidity %; rain/snow/thunder/freezing rain/sleet chance words).
+  Kept 400 days. Not shown in the reports yet; it's for comparing forecasts with what the
+  stations saw.
 - **Sensor spikes** in station snow depth and 6-hour snowfall are filtered out (the page says
   how many).
 - A section that still fails becomes an error page; the rest of the report builds normally.

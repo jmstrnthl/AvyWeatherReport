@@ -284,6 +284,7 @@ class Report:
     page_no: int = 0
     generated: dt.datetime = field(default_factory=lambda: dt.datetime.now(TZ))
     label: str = "Weather report"
+    jpeg_pages: list = field(default_factory=list)  # pages whose images are stored as JPEG
 
     def save(self, fig, section: str | None = None):
         self.page_no += 1
@@ -2630,6 +2631,348 @@ def station_section(rep: Report, site: Site, token: str | None, days: int,
     return "ok" if saved_only or used == ["weather.gov"] else f"ok ({', '.join(used)})"
 
 
+# --------------------------------------------------------------------------- station map
+TERRAIN_TILES = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium"  # AWS open data
+TERRAIN_ZOOM = 14            # ~7 m per pixel here
+NWS_CELLS = os.path.join(CACHE_DIR, "nws_cells.json")  # station -> grid cell, cell outlines
+MAP_MIN_KM = 9               # narrowest map, so tight station clusters still show terrain
+MAP_PAD_KM = 1.6
+MAP_BOX = [0.06, 0.415, 0.88, 0.485]   # map axes on the page
+MAP_DPI = 250   # terrain and contours are drawn as one image at this resolution
+MAP_JPEG_QUALITY = 80
+MAP_OBS_MAX_AGE = dt.timedelta(hours=3)  # older station readings get no barb/temperature
+MAP_GROUPS = {"PC": "Park City Mountain", "CV": "Canyons Village", "DV": "Deer Valley",
+              "ALTA": "Alta", "LCC": "Little Cottonwood", "BCC": "Big Cottonwood"}
+MAP_COLORS = ["#c0392b", "#2471a3", "#1e8449", "#8e44ad", "#b9770e"]
+
+
+def _tile_xy(lon: float, lat: float, z: int) -> tuple[float, float]:
+    n = 2 ** z
+    return ((lon + 180) / 360 * n,
+            (1 - np.arcsinh(np.tan(np.radians(lat))) / np.pi) / 2 * n)
+
+
+def terrain(west: float, east: float, south: float, north: float, z: int = TERRAIN_ZOOM):
+    """Elevation (ft) over a lon/lat box from the AWS Terrain Tiles (Terrarium PNGs).
+    Returns (dem, lons, lats) with dem[row, col] at (lats[row], lons[col])."""
+    x0, y0 = _tile_xy(west, north, z)
+    x1, y1 = _tile_xy(east, south, z)
+    rows = []
+    for ty in range(int(y0), int(y1) + 1):
+        row = []
+        for tx in range(int(x0), int(x1) + 1):
+            r = get(f"{TERRAIN_TILES}/{z}/{tx}/{ty}.png")
+            a = np.asarray(Image.open(io.BytesIO(r.content)).convert("RGB")).astype(float)
+            row.append(a[..., 0] * 256 + a[..., 1] + a[..., 2] / 256 - 32768)
+        rows.append(np.hstack(row))
+    dem = np.vstack(rows) * 3.28084
+    n = 2 ** z
+    px = (int(x0) * 256 + np.arange(dem.shape[1]) + 0.5) / 256 / n
+    py = (int(y0) * 256 + np.arange(dem.shape[0]) + 0.5) / 256 / n
+    lons = px * 360 - 180
+    lats = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * py))))
+    return dem, lons, lats
+
+
+def _smooth(a: np.ndarray, sigma: float = 1.2) -> np.ndarray:
+    """Gaussian blur (separable), so 40 ft contours on the 7 m grid aren't jagged."""
+    r = int(3 * sigma)
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    k /= k.sum()
+    a = np.pad(a, r, mode="edge")
+    a = np.apply_along_axis(lambda v: np.convolve(v, k, "valid"), 0, a)
+    return np.apply_along_axis(lambda v: np.convolve(v, k, "valid"), 1, a)
+
+
+def nws_cell(lat: float, lon: float) -> tuple[str, list]:
+    """The NWS forecast grid cell ("SLC 112,168") for a point and the cell's outline
+    (lon/lat ring). Saved in data/nws_cells.json, so each is looked up only once."""
+    cache = json.load(open(NWS_CELLS)) if os.path.exists(NWS_CELLS) else {"points": {}, "cells": {}}
+    key = f"{lat:.4f},{lon:.4f}"
+    if key not in cache["points"]:
+        pr = get(f"{NWS_API}/points/{key}", headers=NWS_API_HEADERS).json()["properties"]
+        cache["points"][key] = f"{pr['gridId']} {pr['gridX']},{pr['gridY']}"
+    cell = cache["points"][key]
+    if cell not in cache["cells"]:
+        office, xy = cell.split()
+        g = get(f"{NWS_API}/gridpoints/{office}/{xy}", headers=NWS_API_HEADERS).json()
+        cache["cells"][cell] = g["geometry"]["coordinates"][0]
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with open(NWS_CELLS, "w") as f:
+        json.dump(cache, f, indent=0, sort_keys=True)
+    return cell, cache["cells"][cell]
+
+
+def _place_labels(ax, items, avoid):
+    """Annotate (lon, lat, text, color) items, trying offsets around each marker until the
+    label overlaps no earlier label, marker or the map edge."""
+    fig = ax.figure
+    renderer = fig.canvas.get_renderer()
+    frame = ax.get_window_extent(renderer)
+    halo = [patheffects.withStroke(linewidth=2.2, foreground="white")]
+    taken = list(avoid)
+    tries = [(8, 4), (8, -4), (-8, 4), (-8, -4), (0, 10), (0, -10), (14, 14), (-14, -14),
+             (14, -14), (-14, 14), (22, 0), (-22, 0)]
+    for lon, lat, text, color in items:
+        best = None
+        for ox, oy in tries:
+            ann = ax.annotate(text, (lon, lat), xytext=(ox, oy), textcoords="offset points",
+                              fontsize=6.6, weight="bold", color=color, path_effects=halo,
+                              ha="left" if ox > 0 else "right" if ox < 0 else "center",
+                              va="bottom" if oy > 0 else "top", zorder=6)
+            bb = ann.get_window_extent(renderer).expanded(1.04, 1.08)
+            inside = (bb.x0 >= frame.x0 and bb.x1 <= frame.x1 and bb.y0 >= frame.y0
+                      and bb.y1 <= frame.y1)
+            if inside and not any(bb.overlaps(t) for t in taken):
+                best = ann
+                break
+            ann.remove()
+        if best is None:  # nothing free: first choice
+            best = ax.annotate(text, (lon, lat), xytext=tries[0], textcoords="offset points",
+                               fontsize=6.6, weight="bold", color=color, path_effects=halo,
+                               ha="left", va="bottom", zorder=6)
+        taken.append(best.get_window_extent(renderer))
+
+
+def _terrain_image(X0, X1, Y0, Y1, km_lon) -> np.ndarray:
+    """Shaded terrain with 40 ft contours for the map box, drawn off-screen as one RGB
+    image (vector contours would add megabytes; the page stores this as a JPEG)."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.colors import LightSource
+    from matplotlib.figure import Figure
+    dem, glon, glat = terrain(X0, X1, Y0, Y1)
+    f = Figure(figsize=(MAP_BOX[2] * PAGE[0], MAP_BOX[3] * PAGE[1]), dpi=MAP_DPI)
+    canvas = FigureCanvasAgg(f)
+    ax = f.add_axes([0, 0, 1, 1])
+    ax.axis("off")
+    cmap = LinearSegmentedColormap.from_list(
+        "terrain", ["#c9d8b6", "#e3e0c3", "#d9c9a8", "#c8b79c", "#f2efe9"])
+    dx = (glon[-1] - glon[0]) / len(glon) * km_lon * 3280.84  # ft per pixel
+    rgb = LightSource(azdeg=315, altdeg=40).shade(
+        dem, cmap=cmap, blend_mode="soft", vert_exag=1.4, dx=dx, dy=dx,
+        vmin=np.percentile(dem, 1), vmax=np.percentile(dem, 99.5) + 300)
+    ax.imshow(rgb, extent=[glon[0], glon[-1], glat[-1], glat[0]], origin="upper",
+              interpolation="bilinear", aspect="auto")
+    LON, LAT = np.meshgrid(glon, glat)
+    sm = _smooth(dem)
+    lv = np.arange(np.floor(dem.min() / 1000) * 1000, dem.max() + 40, 40)
+    ax.contour(LON, LAT, sm, levels=[v for v in lv if v % 200], colors="#6b5b45",
+               linewidths=0.12, alpha=0.45)
+    ax.contour(LON, LAT, sm, levels=[v for v in lv if v % 1000 and not v % 200],
+               colors="#5a4a35", linewidths=0.35, alpha=0.7)
+    cs = ax.contour(LON, LAT, sm, levels=[v for v in lv if not v % 1000], colors="#4a3a25",
+                    linewidths=0.7, alpha=0.85)
+    ax.clabel(cs, fmt=lambda v: f"{v:,.0f}", fontsize=5.5, inline_spacing=2, colors="#4a3a25")
+    ax.set_xlim(X0, X1)
+    ax.set_ylim(Y0, Y1)
+    canvas.draw()
+    return np.asarray(canvas.buffer_rgba())[..., :3].copy()
+
+
+def latest_reading(stid: str, now: dt.datetime) -> dict | None:
+    """The station's newest saved reading (data/obs_<ID>.csv) with a temperature or wind,
+    if it's within MAP_OBS_MAX_AGE of `now`."""
+    obs = load_saved_obs(stid)
+    if obs.empty:
+        return None
+    cols = [c for c in ("temp", "wind") if c in obs]
+    obs = obs.dropna(subset=cols, how="all") if cols else obs.iloc[0:0]
+    if obs.empty or now - obs.index[-1] > MAP_OBS_MAX_AGE:
+        return None
+    r = obs.iloc[-1]
+    num = lambda k: float(r[k]) if k in r and pd.notna(r[k]) else None
+    return {"time": obs.index[-1], "temp": num("temp"), "wind": num("wind"),
+            "gust": num("gust"), "wdir": num("wdir")}
+
+
+def _wind_words(rd: dict) -> str:
+    if rd["wind"] is None:
+        return ""
+    if rd["wind"] < 1:
+        return "calm"
+    d = _COMPASS16[int((rd["wdir"] % 360) / 22.5 + 0.5) % 16] + " " if rd["wdir"] is not None else ""
+    g = f" G{rd['gust']:.0f}" if rd["gust"] is not None and rd["gust"] > rd["wind"] else ""
+    return f"{d}{rd['wind']:.0f}{g} mph"
+
+
+def station_map_section(rep: Report, site: Site, section: str = "Station map"):
+    """Last page: the area's weather stations and forecast points on shaded terrain with
+    40 ft contours, the NWS grid cell each forecast comes from, and a location table."""
+    stations = [(name, elev, sid, *_station_latlon(sid)) for name, elev, sid in site.stations]
+    at_station = {pt.stid for pt in site.points if pt.stid}
+    free_points = [pt for pt in site.points if not pt.stid]
+    lats = [s[3] for s in stations] + [pt.lat for pt in free_points]
+    lons = [s[4] for s in stations] + [pt.lon for pt in free_points]
+
+    # map frame: everything plus padding, widened to the map box's shape
+    lat0 = (min(lats) + max(lats)) / 2
+    km_lat, km_lon = 111.32, 111.32 * np.cos(np.radians(lat0))
+    w_km = max((max(lons) - min(lons)) * km_lon + 2 * MAP_PAD_KM, MAP_MIN_KM)
+    h_km = (max(lats) - min(lats)) * km_lat + 2 * MAP_PAD_KM
+    shape = (MAP_BOX[2] * PAGE[0]) / (MAP_BOX[3] * PAGE[1])
+    w_km, h_km = max(w_km, h_km * shape), max(h_km, w_km / shape)
+    cx, cy = (min(lons) + max(lons)) / 2, lat0
+    X0, X1 = cx - w_km / 2 / km_lon, cx + w_km / 2 / km_lon
+    Y0, Y1 = cy - h_km / 2 / km_lat, cy + h_km / 2 / km_lat
+
+    cells = {}
+    rows = []
+    groups = {}
+    readings = {sid: latest_reading(sid, rep.generated) for _, _, sid, _, _ in stations}
+    times = [rd["time"] for rd in readings.values() if rd]
+    if times:
+        when = (f"{max(times):%H:%M %Z}" if min(times) == max(times)
+                else f"{min(times):%H:%M}–{max(times):%H:%M %Z}")
+        obs_note = (f"Wind barbs and temperatures: latest station readings ({when}) · barb "
+                    "points into the wind; knots: half 5, full 10, pennant 50")
+    else:
+        obs_note = "No recent station readings for wind barbs and temperatures"
+
+    def group_color(name):
+        g = name.split(" - ")[0] if " - " in name else ""
+        if g not in groups:
+            groups[g] = MAP_COLORS[len(groups) % len(MAP_COLORS)]
+        return groups[g]
+
+    fig = plt.figure(figsize=PAGE, dpi=MAP_DPI)  # images are stored at the figure's dpi
+    fig.text(0.06, 0.955, f"Station map — {site.title}", fontsize=15, weight="bold", color=C_TEXT)
+    fig.text(0.06, 0.937, "Weather stations and NWS forecast points on shaded terrain · contours every "
+             "40 ft (heavier every 200 ft, labeled every 1,000 ft)\n"
+             "Dashed squares: the 2.5 km NWS forecast grid cells the forecasts come from "
+             "(NWS grid X,Y)\n" + obs_note, fontsize=7.2, color=C_MUTED, va="top")
+    ax = fig.add_axes(MAP_BOX)
+    ax.imshow(_terrain_image(X0, X1, Y0, Y1, km_lon), extent=[X0, X1, Y0, Y1],
+              origin="upper", interpolation="none", zorder=0)
+
+    labels = []
+    barbs = []  # (lon, lat, bearing) so labels keep clear of the barbs
+    for name, elev, sid, lat, lon in stations:
+        try:
+            cell, ring = nws_cell(lat, lon)
+            cells[cell] = ring
+        except Exception as e:
+            print(f"  no NWS grid cell for {sid}: {e}", file=sys.stderr)
+            cell = "—"
+        col = group_color(name)
+        ax.scatter(lon, lat, marker="^", s=70, color=col, ec="white", lw=0.8, zorder=5)
+        if sid in at_station:
+            ax.scatter(lon, lat, marker="o", s=230, facecolors="none", ec="#111111", lw=1.0, zorder=4)
+        rd = readings.get(sid)
+        line = ""
+        if rd:
+            if rd["wind"] is not None:
+                kt = rd["wind"] / 1.15078
+                b = np.radians(rd["wdir"] if rd["wdir"] is not None else 0)
+                u, v = -kt * np.sin(b), -kt * np.cos(b)  # vector the wind blows toward
+                ax.barbs([lon], [lat], [u], [v], length=7.5, lw=0.9, color="#111111",
+                         sizes=dict(emptybarb=0.18), zorder=5.5)
+                barbs.append((lon, lat, b if kt >= 1 else None))
+            line = "\n" + "  ".join(x for x in (
+                f"{rd['temp']:.0f}°F" if rd["temp"] is not None else "", _wind_words(rd)) if x)
+        labels.append((lon, lat, f"{name}\n{elev:,} ft{line}", col))
+        rows.append((name, sid, f"{elev:,}", f"{lat:.4f}, {lon:.4f}", cell.split()[-1],
+                     "report page + archive" if sid in at_station
+                     else "archive" if site.archive_station_forecasts else "—"))
+    for pt in free_points:
+        try:
+            cell, ring = nws_cell(pt.lat, pt.lon)
+            cells[cell] = ring
+        except Exception as e:
+            print(f"  no NWS grid cell for {pt.label}: {e}", file=sys.stderr)
+            cell = "—"
+        ax.scatter(pt.lon, pt.lat, marker="o", s=60, color="white", ec="#111111", lw=1.2, zorder=5)
+        labels.append((pt.lon, pt.lat, f"{pt.label} forecast\n{pt.elev:,} ft", "#111111"))
+        rows.append((f"{pt.label} (forecast point)", "—", f"{pt.elev:,}",
+                     f"{pt.lat:.4f}, {pt.lon:.4f}", cell.split()[-1], "report page + archive"))
+
+    for cell, ring in cells.items():
+        ax.add_patch(plt.Polygon(ring, closed=True, fill=False, ls=(0, (4, 3)), lw=0.8,
+                                 ec="#333333", alpha=0.7, zorder=2))
+        top = sorted(ring[:-1], key=lambda q: -q[1])[:2]
+        ax.text((top[0][0] + top[1][0]) / 2, (top[0][1] + top[1][1]) / 2 - 0.0015,
+                cell.split()[-1], fontsize=5.3, color="#333333", ha="center", va="top",
+                alpha=0.85, zorder=2, clip_on=True,
+                path_effects=[patheffects.withStroke(linewidth=1.5, foreground="white", alpha=0.7)])
+
+    ax.set_xlim(X0, X1)
+    ax.set_ylim(Y0, Y1)
+    ax.set_aspect(1 / np.cos(np.radians(lat0)))
+    ax.tick_params(labelsize=6, colors=C_MUTED)
+    ax.xaxis.set_major_formatter(lambda v, _: f"{abs(v):.2f}°W")
+    ax.yaxis.set_major_formatter(lambda v, _: f"{v:.2f}°N")
+    halo = [patheffects.withStroke(linewidth=2.2, foreground="white")]
+    km = 1 / km_lon  # 2 km scale bar, north arrow
+    sx, sy = X0 + 0.04 * (X1 - X0), Y0 + 0.045 * (Y1 - Y0)
+    for i in range(2):
+        ax.add_patch(plt.Rectangle((sx + i * km, sy), km, 0.008 * (Y1 - Y0),
+                                   fc="#222222" if i == 0 else "white", ec="#222222", lw=0.6, zorder=7))
+    ax.text(sx, sy + 0.014 * (Y1 - Y0), "0", fontsize=5.5, ha="center", zorder=7, path_effects=halo)
+    ax.text(sx + 2 * km, sy + 0.014 * (Y1 - Y0), "2 km  (1.2 mi)", fontsize=5.5, zorder=7,
+            path_effects=halo)
+    nx = X1 - 0.04 * (X1 - X0)
+    ax.annotate("N", xy=(nx, Y1 - 0.05 * (Y1 - Y0)), xytext=(nx, Y1 - 0.14 * (Y1 - Y0)),
+                ha="center", fontsize=8, weight="bold", zorder=7,
+                arrowprops=dict(arrowstyle="-|>", color="#222222", lw=1.2))
+    fig.canvas.draw()  # positions, so labels can avoid each other and the markers
+    rend = fig.canvas.get_renderer()
+    pt = fig.dpi / 72  # display pixels per point
+    avoid = []
+    for lon, lat, *_ in labels:
+        x, y = ax.transData.transform((lon, lat))
+        avoid.append(mtransforms.Bbox([[x - 5 * pt, y - 5 * pt], [x + 5 * pt, y + 5 * pt]]))
+    for lon, lat, b in barbs:  # the staff runs from the station toward where wind comes from
+        x, y = ax.transData.transform((lon, lat))
+        L = 7.5 * pt if b is not None else 3 * pt
+        ex, ey = (x + L * np.sin(b), y + L * np.cos(b)) if b is not None else (x, y)
+        avoid.append(mtransforms.Bbox([[min(x, ex) - 3 * pt, min(y, ey) - 3 * pt],
+                                       [max(x, ex) + 3 * pt, max(y, ey) + 3 * pt]]))
+    _place_labels(ax, labels, avoid)
+
+    lg = fig.add_axes([0.06, 0.342, 0.88, 0.05])
+    lg.axis("off")
+    x, y1, y2 = 0.0, 0.78, 0.22  # row 1: markers; row 2: wind barb key
+    for g, col in groups.items():
+        lg.scatter([x + 0.01], [y1], marker="^", s=55, color=col, ec="white", lw=0.8)
+        lg.text(x + 0.025, y1, f"{MAP_GROUPS.get(g, g) + ' s' if g else 'S'}tation",
+                fontsize=6.8, va="center")
+        x += 0.24
+    if at_station:
+        lg.scatter([x + 0.01], [y1], marker="o", s=150, facecolors="none", ec="#111111", lw=1)
+        lg.text(x + 0.025, y1, "forecast page in the report", fontsize=6.8, va="center")
+    # barb key: winds from the west, so each staff points left from its dot
+    lg.text(0.0, y2, "Wind barbs (knots):", fontsize=6.8, va="center", weight="bold")
+    x = 0.19
+    for kt, txt in [(0, "calm"), (5, "5 kt (half barb)"), (10, "10 kt (full barb)"),
+                    (25, "25 kt"), (50, "50 kt (pennant)")]:
+        bx = x + (0.0 if kt == 0 else 0.035)
+        lg.barbs([bx], [y2], [kt], [0], length=7.5, lw=0.9, color="#111111",
+                 sizes=dict(emptybarb=0.18), clip_on=False)
+        lg.text(bx + 0.012, y2, txt, fontsize=6.6, va="center")
+        x += 0.07 if kt == 0 else 0.165 if kt in (5, 10) else 0.1
+    lg.text(1.0, y2, "1 kt = 1.15 mph", fontsize=6.3, va="center", ha="right", color=C_MUTED)
+    lg.set_xlim(0, 1)
+    lg.set_ylim(0, 1)
+
+    tb = fig.add_axes([0.06, 0.1, 0.88, 0.24])
+    tb.axis("off")
+    xs = [0.0, 0.33, 0.43, 0.53, 0.72, 0.84]
+    for xx, h in zip(xs, ["Location", "ID", "Elev (ft)", "Lat, lon", "NWS grid cell",
+                          "Forecast saved as"]):
+        tb.text(xx, 0.96, h, fontsize=7.2, weight="bold", va="top")
+    tb.plot([0, 1], [0.9, 0.9], color="#bbbbbb", lw=0.6)
+    for i, r in enumerate(rows):
+        for xx, v in zip(xs, r):
+            tb.text(xx, 0.85 - i * 0.095, v, fontsize=6.8, va="top",
+                    color=C_TEXT if xx == 0 else C_MUTED)
+    tb.set_xlim(0, 1)
+    tb.set_ylim(0, 1)
+    fig.text(0.06, 0.075, f"Terrain: AWS Terrain Tiles (USGS 3DEP-based), zoom {TERRAIN_ZOOM} "
+             "(~7 m), lightly smoothed for contours.  Grid cells: api.weather.gov.",
+             fontsize=6, color=C_MUTED)
+    rep.save(fig, section)
+    rep.jpeg_pages.append(rep.page_no)
+
+
 # --------------------------------------------------------------------------- title + contents
 def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str]],
                subtitle: str = "Comprehensive weather report", window: str | None = None,
@@ -2667,7 +3010,8 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
             + [f"{WRH_TIMESERIES}?site={ids}&hourly=true&hours=720",
                "https://api.synopticdata.com/v2 (fallback)",
                "https://api.weather.gov (station observations, fallback)",
-               f"{GOES_BUCKET} (GOES-18 cloud optical depth {GOES_COD}, sunlight {GOES_DSR})"])
+               f"{GOES_BUCKET} (GOES-18 cloud optical depth {GOES_COD}, sunlight {GOES_DSR})",
+               f"{TERRAIN_TILES} (station map terrain)"])
     if y - 0.025 - 0.018 * min(3, len(srcs)) < BOTTOM:  # don't strand the heading
         fig = plt.figure(figsize=PAGE); figs.append(fig); y = 0.93
     fig.text(0.06, y, "Sources", fontsize=12, weight="bold"); y -= 0.025
@@ -2686,9 +3030,11 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
 TOC_LINK = "#report-page-"
 
 
-def link_contents(path: str):
+def link_contents(path: str, jpeg_pages: list[int] = ()):
     """matplotlib can only write web links, so the contents entries are written as
-    '#report-page-N' links and rewritten here into jumps to page N of the same PDF."""
+    '#report-page-N' links and rewritten here into jumps to page N of the same PDF.
+    Images on `jpeg_pages` (1-based) are re-stored as JPEG: matplotlib only writes
+    lossless images, which for the shaded-terrain map is several MB."""
     try:
         from pypdf import PdfReader, PdfWriter
         from pypdf.generic import ArrayObject, NameObject
@@ -2709,6 +3055,10 @@ def link_contents(path: str):
             del annot["/A"]
             annot[NameObject("/Dest")] = ArrayObject(
                 [pages[n].indirect_reference, NameObject("/Fit")])
+            changed += 1
+    for n in jpeg_pages:
+        for img in pages[n - 1].images:
+            img.replace(img.image.convert("RGB"), quality=MAP_JPEG_QUALITY)
             changed += 1
     if changed:
         tmp = path + ".links.pdf"
@@ -2744,13 +3094,14 @@ def write_report(site: Site, sections: list, out: str, now: dt.datetime, doc_tit
             d = pdf.infodict()
             d["Title"] = doc_title
             d["CreationDate"] = now
+        build.jpeg_pages = rep.jpeg_pages
         return rep.toc, statuses
 
     tmp = out + ".tmp.pdf"
     toc, statuses = build(tmp)
     os.remove(tmp)
     build(out, statuses_in=statuses, toc_in=toc)
-    link_contents(out)
+    link_contents(out, build.jpeg_pages)
     print(f"Wrote {out}\n")
     return statuses
 
@@ -2793,10 +3144,11 @@ def build_season_report(site: Site, start: dt.date, now: dt.datetime, outdir: st
                          section="Avalanches this season (UAC)")))
     sections.append(("Avalanche activity by week (UAC)",
                      lambda r: avalanche_heatmap_section(r, start)))
+    sections.append(("Station map", lambda r: station_map_section(r, site)))
     ids = "|".join(sid for _, _, sid in site.stations)
     srcs = ([f"data/obs_<ID>.csv (saved weather.gov station history: {ids})"]
             + (["https://www.ncei.noaa.gov/access/homr/api", NCEI_DATA] if site.ncei_ghcnd else [])
-            + [f"{UAC_EXPLORER} (avalanches, {AVY_REGION})"])
+            + [f"{UAC_EXPLORER} (avalanches, {AVY_REGION})", f"{TERRAIN_TILES} (station map terrain)"])
     write_report(site, sections, out, now, f"{site.title} season report",
                  lambda rep, st: title_page(rep, site, days, st, subtitle="Season history report",
                                             window=period, sources=srcs))
@@ -2827,6 +3179,7 @@ def build_report(site: Site, args, overrides: dict[str, str], now: dt.datetime,
     # failure marks the run incomplete, so the catch-up run tries again
     sections.append(("Satellite sky (GOES-18)", lambda r: goes_status()))
     sections.append(("Avalanches past 7 days (UAC)", lambda r: avalanche_activity_section(r)))
+    sections.append(("Station map", lambda r: station_map_section(r, site)))
 
     statuses = write_report(site, sections, out, now, f"{site.title} weather report",
                             lambda rep, st: title_page(rep, site, args.days, st))

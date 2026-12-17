@@ -44,6 +44,17 @@ The newest reports are always at these links (updated after every scheduled run)
 8. **Avalanches past 7 days** – UAC avalanches in the Salt Lake region by aspect and elevation,
    each avalanche colored by problem and faded by age, plus counts by type, problem, weak layer
    and trigger.
+9. **Station map** (last page, also in the season report) – the area's weather stations and
+   forecast points on shaded terrain with 40 ft contours (heavier every 200 ft, labeled every
+   1,000 ft), the dashed 2.5 km NWS grid cell each forecast comes from, and a table of each
+   location's ID, elevation, coordinates, grid cell and whether its forecast gets a report
+   page or is archived. Terrain is from the AWS Terrain Tiles (USGS 3DEP-based, ~7 m),
+   downloaded each run; station grid cells are looked up once and saved in
+   `data/nws_cells.json`. The terrain is stored as one JPEG image (about 0.7 MB per page).
+   Each station also shows its latest reading: a standard wind barb (pointing into the wind;
+   knots: half barb 5, full barb 10, pennant 50) and the temperature, wind direction, speed
+   and gust in its label (the legend has a barb key). Readings older than 3 hours are left
+   off.
 
 ## How it runs
 

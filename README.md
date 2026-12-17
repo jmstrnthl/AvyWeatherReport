@@ -25,26 +25,7 @@ The newest reports are always at these links (updated after every scheduled run)
 2. **Avalanche forecast** – the Utah Avalanche Center (UAC) Salt Lake forecast: danger rose,
    forecast text, and each avalanche problem with its location rose.
 3. **NWS Area Forecast Discussion** – Salt Lake City.
-4. **NWS point forecasts** (one page per point) – a next-24-hours column on the left (with the
-   steepest forecast warming marked) beside 7-day hourly charts (temperature, wind,
-   precipitation chance, sky cover), and a daily summary table. Wind direction is drawn as
-   small compass glyphs: the shaded wedge points where the wind comes from (north up). Gusts
-   are shown when the forecast table includes them.
-5. **Ensemble plumes** – University of Utah GEFS-downscaled "Utah Snow Ensemble" plume and the
-   RRFS hourly snow ensemble plume for the area's plume site.
-6. **NCEI co-op page** – daily high/low, snowfall and snow depth from the area's NCEI co-op
-   station (found with the HOMR API), plus a nearby station's 6-hour snowfall and hourly snow
-   depth.
-7. **Station history** (one page per station) – 30-day daily temperature (box-and-whisker,
-   colored by the day's steepest 2-hour warming), wind speed, a **Sky** panel (GOES-18 satellite,
-   30 days: cloud thickness as optical depth τ, and sunlight reaching the ground as % of a
-   clear-sky day with the daily total in kWh/m²), wind direction, and the last 24 hours of
-   temperature, wind and gusts (with a direction wedge every 2 hours, like the forecast pages),
-   sky, and a wind rose.
-8. **Avalanches past 7 days** – UAC avalanches in the Salt Lake region by aspect and elevation,
-   each avalanche colored by problem and faded by age, plus counts by type, problem, weak layer
-   and trigger.
-9. **Station map** (last page, also in the season report) – the area's weather stations and
+4. **Station map** (after the forecast discussion; the last page of the season report) – the area's weather stations and
    forecast points on shaded terrain with 40 ft contours (heavier every 200 ft, labeled every
    1,000 ft), the dashed 2.5 km NWS grid cell each forecast comes from, and a table of each
    location's ID, elevation, coordinates, grid cell and whether its forecast gets a report
@@ -53,8 +34,29 @@ The newest reports are always at these links (updated after every scheduled run)
    `data/nws_cells.json`. The terrain is stored as one JPEG image (about 0.7 MB per page).
    Each station also shows its latest reading: a standard wind barb (pointing into the wind;
    knots: half barb 5, full barb 10, pennant 50) and the temperature, wind direction, speed
-   and gust in its label (the legend has a barb key). Readings older than 3 hours are left
-   off.
+   and gust in its label (the legend has a barb key). Some stations reach weather.gov hours
+   late; when a station's newest reading is over 3 hours old, the NWS API's latest
+   observation is tried, and if nothing newer exists the old reading is drawn in gray with
+   its time. Readings over 24 hours old are left off.
+5. **NWS point forecasts** (one page per point) – a next-24-hours column on the left (with the
+   steepest forecast warming marked) beside 7-day hourly charts (temperature, wind,
+   precipitation chance, sky cover), and a daily summary table. Wind direction is drawn as
+   small compass glyphs: the shaded wedge points where the wind comes from (north up). Gusts
+   are shown when the forecast table includes them.
+6. **Ensemble plumes** – University of Utah GEFS-downscaled "Utah Snow Ensemble" plume and the
+   RRFS hourly snow ensemble plume for the area's plume site.
+7. **NCEI co-op page** – daily high/low, snowfall and snow depth from the area's NCEI co-op
+   station (found with the HOMR API), plus a nearby station's 6-hour snowfall and hourly snow
+   depth.
+8. **Station history** (one page per station) – 30-day daily temperature (box-and-whisker,
+   colored by the day's steepest 2-hour warming), wind speed, a **Sky** panel (GOES-18 satellite,
+   30 days: cloud thickness as optical depth τ, and sunlight reaching the ground as % of a
+   clear-sky day with the daily total in kWh/m²), wind direction, and the last 24 hours of
+   temperature, wind and gusts (with a direction wedge every 2 hours, like the forecast pages),
+   sky, and a wind rose.
+9. **Avalanches past 7 days** – UAC avalanches in the Salt Lake region by aspect and elevation,
+   each avalanche colored by problem and faded by age, plus counts by type, problem, weak layer
+   and trigger.
 
 ## How it runs
 

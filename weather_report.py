@@ -2095,8 +2095,19 @@ def _parse_wrh_table(rows: list[list[str]], now: dt.datetime) -> pd.DataFrame:
     return df[~df.index.duplicated()].sort_index()
 
 
+_OBS_FETCHED: dict = {}  # per run: the station map and station pages share one download
+
+
 def fetch_station_obs(stations_cfg: list[tuple], token: str | None, days: int,
                       overrides: dict[str, str]):
+    key = (tuple(map(tuple, stations_cfg)), token, days, tuple(sorted(overrides.items())))
+    if key not in _OBS_FETCHED:
+        _OBS_FETCHED[key] = _fetch_station_obs(stations_cfg, token, days, overrides)
+    return _OBS_FETCHED[key]
+
+
+def _fetch_station_obs(stations_cfg: list[tuple], token: str | None, days: int,
+                       overrides: dict[str, str]):
     """Fresh observations for every station, trying sources in order:
       1. the weather.gov timeseries page (full hourly history for the whole window),
       2. Synoptic, when a token is set and works (last 7 days on the free plan),
@@ -2640,7 +2651,8 @@ MAP_PAD_KM = 1.6
 MAP_BOX = [0.06, 0.415, 0.88, 0.485]   # map axes on the page
 MAP_DPI = 250   # terrain and contours are drawn as one image at this resolution
 MAP_JPEG_QUALITY = 80
-MAP_OBS_MAX_AGE = dt.timedelta(hours=3)  # older station readings get no barb/temperature
+MAP_OBS_MAX_AGE = dt.timedelta(hours=3)    # older readings are drawn gray, with their time
+MAP_OBS_SHOW_OLD = dt.timedelta(hours=24)  # older than this: no barb/temperature at all
 MAP_GROUPS = {"PC": "Park City Mountain", "CV": "Canyons Village", "DV": "Deer Valley",
               "ALTA": "Alta", "LCC": "Little Cottonwood", "BCC": "Big Cottonwood"}
 MAP_COLORS = ["#c0392b", "#2471a3", "#1e8449", "#8e44ad", "#b9770e"]
@@ -2769,20 +2781,48 @@ def _terrain_image(X0, X1, Y0, Y1, km_lon) -> np.ndarray:
     return np.asarray(canvas.buffer_rgba())[..., :3].copy()
 
 
-def latest_reading(stid: str, now: dt.datetime) -> dict | None:
-    """The station's newest saved reading (data/obs_<ID>.csv) with a temperature or wind,
-    if it's within MAP_OBS_MAX_AGE of `now`."""
-    obs = load_saved_obs(stid)
-    if obs.empty:
+def _api_latest(stid: str) -> dict | None:
+    """The station's latest observation from the NWS API (api.weather.gov), in °F/mph."""
+    p = get(f"{NWS_API}/stations/{stid}/observations/latest",
+            headers=NWS_API_HEADERS).json()["properties"]
+    val = lambda k: (p.get(k) or {}).get("value")
+    c, w, g, d = val("temperature"), val("windSpeed"), val("windGust"), val("windDirection")
+    if c is None and w is None:
         return None
-    cols = [c for c in ("temp", "wind") if c in obs]
-    obs = obs.dropna(subset=cols, how="all") if cols else obs.iloc[0:0]
-    if obs.empty or now - obs.index[-1] > MAP_OBS_MAX_AGE:
+    return {"time": pd.Timestamp(p["timestamp"]).tz_convert(TZ),
+            "temp": c * 9 / 5 + 32 if c is not None else None,
+            "wind": w / 1.609344 if w is not None else None,
+            "gust": g / 1.609344 if g is not None else None,
+            "wdir": float(d) if d is not None else None}
+
+
+def latest_reading(stid: str, now: dt.datetime, fresh: pd.DataFrame | None = None) -> dict | None:
+    """The station's newest reading with a temperature or wind: from this run's download
+    when given, else the saved data (data/obs_<ID>.csv). Some stations reach weather.gov
+    hours late, so when that reading is over MAP_OBS_MAX_AGE old the NWS API's latest
+    observation is tried too. The result is marked "old" past MAP_OBS_MAX_AGE; None past
+    MAP_OBS_SHOW_OLD."""
+    obs = fresh if fresh is not None and not fresh.empty else load_saved_obs(stid)
+    rd = None
+    if not obs.empty:
+        cols = [c for c in ("temp", "wind") if c in obs]
+        obs = obs.dropna(subset=cols, how="all") if cols else obs.iloc[0:0]
+    if not obs.empty:
+        r = obs.iloc[-1]
+        num = lambda k: float(r[k]) if k in r and pd.notna(r[k]) else None
+        rd = {"time": obs.index[-1], "temp": num("temp"), "wind": num("wind"),
+              "gust": num("gust"), "wdir": num("wdir")}
+    if rd is None or now - rd["time"] > MAP_OBS_MAX_AGE:
+        try:
+            api = _api_latest(stid)
+            if api and (rd is None or api["time"] > rd["time"]):
+                rd = api
+        except Exception as e:
+            print(f"  no NWS API reading for {stid}: {e}", file=sys.stderr)
+    if rd is None or now - rd["time"] > MAP_OBS_SHOW_OLD:
         return None
-    r = obs.iloc[-1]
-    num = lambda k: float(r[k]) if k in r and pd.notna(r[k]) else None
-    return {"time": obs.index[-1], "temp": num("temp"), "wind": num("wind"),
-            "gust": num("gust"), "wdir": num("wdir")}
+    rd["old"] = now - rd["time"] > MAP_OBS_MAX_AGE
+    return rd
 
 
 def _wind_words(rd: dict) -> str:
@@ -2795,9 +2835,13 @@ def _wind_words(rd: dict) -> str:
     return f"{d}{rd['wind']:.0f}{g} mph"
 
 
-def station_map_section(rep: Report, site: Site, section: str = "Station map"):
-    """Last page: the area's weather stations and forecast points on shaded terrain with
-    40 ft contours, the NWS grid cell each forecast comes from, and a location table."""
+def station_map_section(rep: Report, site: Site, section: str = "Station map",
+                        obs_source=None):
+    """Map page: the area's weather stations and forecast points on shaded terrain with
+    40 ft contours, the NWS grid cell each forecast comes from, each station's latest
+    wind and temperature, and a location table. obs_source: a function returning this
+    run's fresh observations {stid: df} (the same download the station pages use), or
+    None to use the saved data."""
     stations = [(name, elev, sid, *_station_latlon(sid)) for name, elev, sid in site.stations]
     at_station = {pt.stid for pt in site.points if pt.stid}
     free_points = [pt for pt in site.points if not pt.stid]
@@ -2818,13 +2862,25 @@ def station_map_section(rep: Report, site: Site, section: str = "Station map"):
     cells = {}
     rows = []
     groups = {}
-    readings = {sid: latest_reading(sid, rep.generated) for _, _, sid, _, _ in stations}
-    times = [rd["time"] for rd in readings.values() if rd]
+    fresh = {}
+    if obs_source is not None:
+        try:
+            fresh = obs_source()
+        except Exception as e:
+            print(f"  station map: no fresh readings ({e}); using saved data", file=sys.stderr)
+    readings = {sid: latest_reading(sid, rep.generated, fresh.get(sid))
+                for _, _, sid, _, _ in stations}
+    times = [rd["time"] for rd in readings.values() if rd and not rd["old"]]
+    any_old = any(rd and rd["old"] for rd in readings.values())
     if times:
         when = (f"{max(times):%H:%M %Z}" if min(times) == max(times)
                 else f"{min(times):%H:%M}–{max(times):%H:%M %Z}")
-        obs_note = (f"Wind barbs and temperatures: latest station readings ({when}) · barb "
-                    "points into the wind; knots: half 5, full 10, pennant 50")
+        obs_note = (f"Wind barbs and temperatures: latest station readings ({when})"
+                    + (" · gray: a station's last reading is older (time shown)" if any_old
+                       else " · barb points into the wind; knots: half 5, full 10, pennant 50"))
+    elif any_old:
+        obs_note = ("Wind barbs and temperatures: no current station readings; gray shows "
+                    "each station's last reading (time shown)")
     else:
         obs_note = "No recent station readings for wind barbs and temperatures"
 
@@ -2864,11 +2920,14 @@ def station_map_section(rep: Report, site: Site, section: str = "Station map"):
                 kt = rd["wind"] / 1.15078
                 b = np.radians(rd["wdir"] if rd["wdir"] is not None else 0)
                 u, v = -kt * np.sin(b), -kt * np.cos(b)  # vector the wind blows toward
-                ax.barbs([lon], [lat], [u], [v], length=7.5, lw=0.9, color="#111111",
+                ax.barbs([lon], [lat], [u], [v], length=7.5, lw=0.9,
+                         color="#9a9a9a" if rd["old"] else "#111111",
                          sizes=dict(emptybarb=0.18), zorder=5.5)
                 barbs.append((lon, lat, b if kt >= 1 else None))
             line = "\n" + "  ".join(x for x in (
                 f"{rd['temp']:.0f}°F" if rd["temp"] is not None else "", _wind_words(rd)) if x)
+            if rd["old"]:
+                line += f"\n(reading from {rd['time']:%I %p %a})".replace("from 0", "from ")
         labels.append((lon, lat, f"{name}\n{elev:,} ft{line}", col))
         rows.append((name, sid, f"{elev:,}", f"{lat:.4f}, {lon:.4f}", cell.split()[-1],
                      "report page + archive" if sid in at_station
@@ -3161,6 +3220,9 @@ def build_report(site: Site, args, overrides: dict[str, str], now: dt.datetime,
     sections = [
         ("Avalanche forecast (UAC)", lambda r: avalanche_section(r)),
         ("NWS forecast discussion", lambda r: afd_section(r)),
+        ("Station map", lambda r: station_map_section(
+            r, site, obs_source=lambda: fetch_station_obs(
+                site.stations, args.synoptic_token, args.days, overrides)[1])),
     ]
     for pt in site.points:
         sections.append((f"NWS forecast: {pt.label}",
@@ -3179,7 +3241,6 @@ def build_report(site: Site, args, overrides: dict[str, str], now: dt.datetime,
     # failure marks the run incomplete, so the catch-up run tries again
     sections.append(("Satellite sky (GOES-18)", lambda r: goes_status()))
     sections.append(("Avalanches past 7 days (UAC)", lambda r: avalanche_activity_section(r)))
-    sections.append(("Station map", lambda r: station_map_section(r, site)))
 
     statuses = write_report(site, sections, out, now, f"{site.title} weather report",
                             lambda rep, st: title_page(rep, site, args.days, st))

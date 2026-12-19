@@ -11,6 +11,12 @@
  *            only if the published reports are more than REFRESH_AFTER_HOURS old, so the
  *            button can't be used to spam runs.
  *
+ * Optional follow-on workflow: set Script properties FOLLOW_REPO ("owner/name") and
+ * FOLLOW_WORKFLOW (e.g. "loading.yml"), and tick() also starts that workflow once per
+ * slot, right after the slot's reports are published (or FOLLOW_GIVE_UP_HOURS after the
+ * slot if they never are). The token needs Actions read/write on that repo too. The
+ * names live in Script properties, not here, so they stay out of this public file.
+ *
  * Setup (once): see "Reliable schedule and Refresh button" in the repository README.
  * The GitHub token is kept in Project Settings > Script properties as GITHUB_TOKEN,
  * never in this file.
@@ -28,6 +34,7 @@ const MAX_TRIES_PER_SLOT = 3;        // ...at most this many times per slot
 const REFRESH_AFTER_HOURS = 7;       // the button only works when reports are older than this
 const BUTTON_COOLDOWN_MIN = 30;      // and at most once per this many minutes
 const BUTTON_SENDS_EMAIL = false;    // button runs update the website; set true to email too
+const FOLLOW_GIVE_UP_HOURS = 3;      // start the follow-on run anyway this long after the slot
 
 
 // ------------------------------------------------------------------ scheduler
@@ -42,6 +49,7 @@ function tick() {
   const generated = st ? new Date(st.generated) : null;
   const fresh = generated && generated >= slot;
 
+  followOn_(props, slot, fresh, now);
   if (fresh && st.complete) return;                       // this slot is done
   if (runActive_()) return;                               // a run is going; wait for it
 
@@ -58,6 +66,21 @@ function tick() {
   }
   props.setProperty(key, JSON.stringify(state));
   cleanup_(props, slot);
+}
+
+// The optional follow-on workflow (Script properties FOLLOW_REPO, FOLLOW_WORKFLOW): once
+// per slot, after the slot's reports are published, so it uses the newest data.
+function followOn_(props, slot, fresh, now) {
+  const repo = props.getProperty('FOLLOW_REPO');
+  const workflow = props.getProperty('FOLLOW_WORKFLOW');
+  if (!repo || !workflow) return;
+  const key = 'follow ' + slot.toISOString();
+  if (props.getProperty(key)) return;                     // already started for this slot
+  const late = (now - slot) / 3600000 >= FOLLOW_GIVE_UP_HOURS;
+  if (!fresh && !late) return;                            // wait for the reports
+  if (runActive_(repo, workflow)) return;
+  dispatch_({ email: 'true' }, repo, workflow);
+  props.setProperty(key, String(now.getTime()));
 }
 
 // Most recent report time at or before `now` (Mountain time, DST-aware).
@@ -85,7 +108,8 @@ function pad_(n) { return (n < 10 ? '0' : '') + n; }
 function cleanup_(props, keep) {   // forget slots older than two days
   const cutoff = keep.getTime() - 2 * 86400000;
   for (const k of props.getKeys()) {
-    if (k.indexOf('slot ') === 0 && new Date(k.slice(5)).getTime() < cutoff) props.deleteProperty(k);
+    const at = k.indexOf('slot ') === 0 ? k.slice(5) : k.indexOf('follow ') === 0 ? k.slice(7) : null;
+    if (at && new Date(at).getTime() < cutoff) props.deleteProperty(k);
   }
 }
 
@@ -128,7 +152,7 @@ function readStatus_() {
   }
 }
 
-function github_(path, method, body) {
+function github_(path, method, body, repo) {
   const token = PropertiesService.getScriptProperties().getProperty('GITHUB_TOKEN');
   if (!token) throw new Error('Set GITHUB_TOKEN in Project Settings > Script properties');
   const opts = {
@@ -138,24 +162,26 @@ function github_(path, method, body) {
     muteHttpExceptions: true,
   };
   if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
-  return UrlFetchApp.fetch('https://api.github.com/repos/' + REPO + path, opts);
+  return UrlFetchApp.fetch('https://api.github.com/repos/' + (repo || REPO) + path, opts);
 }
 
-function runActive_() {
+function runActive_(repo, workflow) {
   for (const status of ['queued', 'in_progress']) {
-    const r = github_('/actions/workflows/' + WORKFLOW + '/runs?per_page=1&status=' + status);
+    const r = github_('/actions/workflows/' + (workflow || WORKFLOW) + '/runs?per_page=1&status='
+                      + status, 'get', null, repo);
     if (r.getResponseCode() === 200 && JSON.parse(r.getContentText()).total_count > 0) return true;
   }
   return false;
 }
 
-function dispatch_(inputs) {
-  const r = github_('/actions/workflows/' + WORKFLOW + '/dispatches', 'post',
-                    { ref: BRANCH, inputs: inputs });
+function dispatch_(inputs, repo, workflow) {
+  const r = github_('/actions/workflows/' + (workflow || WORKFLOW) + '/dispatches', 'post',
+                    { ref: BRANCH, inputs: inputs }, repo);
   if (r.getResponseCode() !== 204) {
     throw new Error('GitHub refused the run (' + r.getResponseCode() + '): ' + r.getContentText());
   }
-  console.log('Started a run: ' + JSON.stringify(inputs));
+  console.log('Started a run' + (repo ? ' of the follow-on workflow' : '') + ': '
+              + JSON.stringify(inputs));
 }
 
 
@@ -178,4 +204,13 @@ function checkSetup() {
               + (r.getResponseCode() === 200 ? ' (token works)' : ' ' + r.getContentText()));
   console.log('Run in progress: ' + runActive_());
   console.log('Latest report slot: ' + latestSlot_(new Date()));
+  const props = PropertiesService.getScriptProperties();
+  const repo = props.getProperty('FOLLOW_REPO'), wf = props.getProperty('FOLLOW_WORKFLOW');
+  if (repo && wf) {
+    const f = github_('/actions/workflows/' + wf, 'get', null, repo);
+    console.log('Follow-on workflow lookup: HTTP ' + f.getResponseCode()
+                + (f.getResponseCode() === 200 ? ' (token works)' : ' ' + f.getContentText()));
+  } else {
+    console.log('No follow-on workflow set (FOLLOW_REPO / FOLLOW_WORKFLOW)');
+  }
 }

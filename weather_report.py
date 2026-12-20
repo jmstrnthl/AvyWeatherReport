@@ -3422,7 +3422,7 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: st
   <p class="when">Generated {htmlmod.escape(stamp)}</p>
   {refresh_html}
   {"".join(rows)}
-  <footer>Updated twice a day (about 7:30 AM and 7:30 PM Mountain time). Sources: Utah Avalanche
+  <footer>Updated about 5:30 AM, 7:30 AM and 7:30 PM Mountain time. Sources: Utah Avalanche
   Center, NWS Salt Lake City, University of Utah, NCEI and weather.gov station observations.</footer>
 </main>
 </body>

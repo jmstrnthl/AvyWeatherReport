@@ -4,17 +4,18 @@
  * GitHub's own schedule runs hours late, so this Google Apps Script starts the workflow
  * instead (a manual "workflow_dispatch" run, which GitHub starts within about a minute).
  *
- *   tick()   runs every 10 minutes (time trigger). After each report time (7:30 AM and
- *            7:30 PM Mountain) it starts a run if that slot's reports aren't published
- *            yet, and retries once if the run had a failed section.
+ *   tick()   runs every 10 minutes (time trigger). After each slot in SLOTS (5:30 AM,
+ *            7:30 AM and 7:30 PM Mountain) it starts a run if that slot's reports aren't
+ *            published yet, and retries once if the run had a failed section. Each slot
+ *            says whether its run emails the reports.
  *   doGet()  the web app behind the report page's "Refresh now" button. It starts a run
  *            only if the published reports are more than REFRESH_AFTER_HOURS old, so the
  *            button can't be used to spam runs.
  *
  * Optional follow-on workflow: set Script properties FOLLOW_REPO ("owner/name") and
- * FOLLOW_WORKFLOW (e.g. "loading.yml"), and tick() also starts that workflow once per
- * slot, right after the slot's reports are published (or FOLLOW_GIVE_UP_HOURS after the
- * slot if they never are). The token needs Actions read/write on that repo too. The
+ * FOLLOW_WORKFLOW (e.g. "loading.yml"), and tick() also starts that workflow once in each
+ * slot marked follow: true, right after the slot's reports are published (or
+ * FOLLOW_GIVE_UP_HOURS after the slot if they never are). The token needs Actions read/write on that repo too. The
  * names live in Script properties, not here, so they stay out of this public file.
  *
  * Setup (once): see "Reliable schedule and Refresh button" in the repository README.
@@ -27,20 +28,26 @@ const WORKFLOW = 'daily-report.yml';
 const BRANCH = 'main';
 const STATUS_URL = 'https://jmstrnthl.github.io/AvyWeatherReport/status.json';
 const TZ = 'America/Denver';
-const SLOTS = [[7, 30], [19, 30]];   // report times, Mountain time (hour, minute)
+// Report times, Mountain time. email: email the weather reports; follow: also start the
+// follow-on workflow (see above) once this slot's reports are published.
+const SLOTS = [
+  { h: 5,  m: 30, email: false, follow: true  },
+  { h: 7,  m: 30, email: true,  follow: false },
+  { h: 19, m: 30, email: true,  follow: false },
+];
 const RETRY_AFTER_MIN = 60;          // start the slot's run again if nothing new after this
                                      // (a run with a failed section is retried once, 20 min later)
 const MAX_TRIES_PER_SLOT = 3;        // ...at most this many times per slot
 const REFRESH_AFTER_HOURS = 7;       // the button only works when reports are older than this
 const BUTTON_COOLDOWN_MIN = 30;      // and at most once per this many minutes
 const BUTTON_SENDS_EMAIL = false;    // button runs update the website; set true to email too
-const FOLLOW_GIVE_UP_HOURS = 3;      // start the follow-on run anyway this long after the slot
+const FOLLOW_GIVE_UP_HOURS = 1;      // start the follow-on run anyway this long after the slot
 
 
 // ------------------------------------------------------------------ scheduler
 function tick() {
   const now = new Date();
-  const slot = latestSlot_(now);
+  const { time: slot, cfg } = latestSlot_(now);
   const props = PropertiesService.getScriptProperties();
   const key = 'slot ' + slot.toISOString();
   const state = JSON.parse(props.getProperty(key) || '{"tries":0,"retried":false,"last":0}');
@@ -49,17 +56,17 @@ function tick() {
   const generated = st ? new Date(st.generated) : null;
   const fresh = generated && generated >= slot;
 
-  followOn_(props, slot, fresh, now);
+  if (cfg.follow) followOn_(props, slot, fresh, now);
   if (fresh && st.complete) return;                       // this slot is done
   if (runActive_()) return;                               // a run is going; wait for it
 
   if (!fresh) {
     const sinceLast = (now - state.last) / 60000;
     if (state.tries >= MAX_TRIES_PER_SLOT || (state.tries > 0 && sinceLast < RETRY_AFTER_MIN)) return;
-    dispatch_({ subject_suffix: state.tries ? '(updated)' : '', email: 'true' });
+    dispatch_({ subject_suffix: state.tries ? '(updated)' : '', email: String(cfg.email) });
     state.tries += 1; state.last = now.getTime();
   } else if (!state.retried && (now - generated) / 60000 >= 20) {  // published, but a section failed
-    dispatch_({ subject_suffix: '(updated)', email: 'true' });
+    dispatch_({ subject_suffix: '(updated)', email: String(cfg.email) });
     state.retried = true; state.last = now.getTime();
   } else {
     return;
@@ -83,15 +90,15 @@ function followOn_(props, slot, fresh, now) {
   props.setProperty(key, String(now.getTime()));
 }
 
-// Most recent report time at or before `now` (Mountain time, DST-aware).
+// Most recent report time at or before `now` (Mountain time, DST-aware), with its settings.
 function latestSlot_(now) {
   let best = null;
   for (let d = 0; d <= 1; d++) {
     const day = new Date(now.getTime() - d * 86400000);
     const ymd = Utilities.formatDate(day, TZ, 'yyyy-MM-dd');
-    for (const [h, m] of SLOTS) {
-      const t = mountainTime_(ymd, h, m);
-      if (t <= now && (!best || t > best)) best = t;
+    for (const cfg of SLOTS) {
+      const t = mountainTime_(ymd, cfg.h, cfg.m);
+      if (t <= now && (!best || t > best.time)) best = { time: t, cfg: cfg };
     }
   }
   return best;
@@ -203,7 +210,9 @@ function checkSetup() {
   console.log('GitHub workflow lookup: HTTP ' + r.getResponseCode()
               + (r.getResponseCode() === 200 ? ' (token works)' : ' ' + r.getContentText()));
   console.log('Run in progress: ' + runActive_());
-  console.log('Latest report slot: ' + latestSlot_(new Date()));
+  const ls = latestSlot_(new Date());
+  console.log('Latest report slot: ' + ls.time + ' (email ' + ls.cfg.email
+              + ', follow-on ' + ls.cfg.follow + ')');
   const props = PropertiesService.getScriptProperties();
   const repo = props.getProperty('FOLLOW_REPO'), wf = props.getProperty('FOLLOW_WORKFLOW');
   if (repo && wf) {

@@ -1,4 +1,4 @@
-time,temp,wind,gust,wdir,src
+,temp,wind,gust,wdir,src
 2026-10-24 01:00:00+00:00,27.0,7.0,10.0,202.5,weather.gov
 2026-10-24 02:00:00+00:00,27.0,11.0,15.0,180.0,weather.gov
 2026-10-24 03:00:00+00:00,27.0,12.0,15.0,202.5,weather.gov

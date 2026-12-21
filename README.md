@@ -122,6 +122,27 @@ Edit → Version: New version** so the button uses the new code (the URL stays t
 The script's settings at the top of `Code.gs` (report times, the 7-hour refresh limit,
 whether the button sends email) can be changed there.
 
+#### Contact form and download counts
+
+The same web app handles the landing page's contact form and counts report downloads
+(both appear only when `REFRESH_URL` is set):
+
+- **Contact form:** "Send Comments, Questions, Requests to Jonah **HERE!**" opens
+  `contact.html` (Name, Email, Subject, Comments). Submitting it calls `doPost`, which
+  emails the message with the subject `Utah Weather Report - <subject>` and the sender's
+  address as Reply-To. It goes to Script property `CONTACT_TO`, or to the script's own
+  Google account if that isn't set, so the address never appears on the public page. A
+  hidden field catches simple bots, and at most 10 messages an hour are sent. Google allows
+  about 100 script emails a day on a personal account.
+- **Download counts:** clicking a report on the landing page adds one to that report's
+  count for the day (nothing about the visitor is kept). Run `downloadStats` from the
+  function menu to see counts per day and in total. Direct links to the PDFs and the
+  emailed copies aren't counted. GitHub Pages itself offers no download statistics.
+
+After adding these, the script needs permission to send email: run `checkSetup` once and
+approve the prompt. Then **Deploy → Manage deployments → Edit → Version: New version** so
+the web app uses the new code.
+
 #### Checking on it
 
 - **Apps Script:** in the script editor, the **Executions** tab (list icon in the left

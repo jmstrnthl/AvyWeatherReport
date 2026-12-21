@@ -3349,7 +3349,7 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: st
         title = site.title if site else name
         kb = os.path.getsize(p) // 1024
         # ?v= makes browsers fetch the new file instead of a cached copy
-        rows.append(f'<a class="card" href="{name}?v={now:%Y%m%d%H%M}">'
+        rows.append(f'<a class="card" data-dl="{site.key if site else "other"}" href="{name}?v={now:%Y%m%d%H%M}">'
                     f'<span class="t">{htmlmod.escape(title)}</span>'
                     f'<span class="s">{name} · {kb:,} KB</span></a>')
     stamp = f"{now:%A, %B %d %Y at %H:%M %Z}".replace(" 0", " ")
@@ -3383,38 +3383,30 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: st
     }});
   }})();
   </script>"""
+    contact_html = extra_js = ""
+    if refresh_url:
+        contact_html = ('<p class="contact">Send Comments, Questions, Requests to Jonah '
+                        '<a class="btn" href="contact.html">HERE!</a></p>')
+        # count report downloads (clicks on the cards; nothing about the visitor is kept)
+        extra_js = f"""<script>
+  (function () {{
+    var url = {json.dumps(refresh_url)};
+    document.querySelectorAll("a[data-dl]").forEach(function (a) {{
+      a.addEventListener("click", function () {{
+        try {{ fetch(url + "?action=dl&f=" + a.getAttribute("data-dl"),
+                     {{ mode: "no-cors", keepalive: true }}); }} catch (e) {{}}
+      }});
+    }});
+  }})();
+  </script>"""
+        write_contact_page(site_dir, refresh_url, SITE_STYLE)
     page = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Utah Avy Weather Reports</title>
-<style>
-  :root {{ --bg:#f6f7f9; --card:#ffffff; --text:#1d2430; --muted:#5d6675; --line:#dde2e8; --accent:#2e86ab; }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{ --bg:#14181e; --card:#1d232b; --text:#e8ecf1; --muted:#9aa4b1; --line:#2c343e; --accent:#5fb3d6; }}
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{ margin:0; background:var(--bg); color:var(--text);
-         font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }}
-  main {{ max-width:560px; margin:0 auto; padding:40px 16px; }}
-  h1 {{ font-size:1.5rem; margin:0 0 4px; }}
-  .when {{ color:var(--muted); margin:0 0 24px; font-size:.95rem; }}
-  .card {{ display:flex; flex-direction:column; gap:2px; padding:16px 18px; margin:0 0 12px;
-          background:var(--card); border:1px solid var(--line); border-left:4px solid var(--accent);
-          border-radius:8px; color:inherit; text-decoration:none; }}
-  .card:hover {{ border-color:var(--accent); }}
-  .t {{ font-weight:600; font-size:1.05rem; }}
-  .s {{ color:var(--muted); font-size:.85rem; }}
-  footer {{ color:var(--muted); font-size:.8rem; margin-top:28px; }}
-  #stale {{ display:none; margin:0 0 20px; padding:14px 16px; border-radius:8px;
-           background:var(--card); border:1px solid var(--line); }}
-  #stale p {{ margin:0 0 10px; }}
-  #stale button {{ font:inherit; font-weight:600; padding:8px 16px; border-radius:6px;
-                  border:0; background:var(--accent); color:#fff; cursor:pointer; }}
-  #stale button:disabled {{ opacity:.6; cursor:default; }}
-  #msg {{ color:var(--muted); font-size:.9rem; margin-top:10px; }}
-</style>
+<style>{SITE_STYLE}</style>
 </head>
 <body>
 <main>
@@ -3422,15 +3414,124 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: st
   <p class="when">Generated {htmlmod.escape(stamp)}</p>
   {refresh_html}
   {"".join(rows)}
+  {contact_html}
   <footer>Updated about 5:30 AM, 7:30 AM and 7:30 PM Mountain time. Sources: Utah Avalanche
   Center, NWS Salt Lake City, University of Utah, NCEI and weather.gov station observations.</footer>
 </main>
+{extra_js}
 </body>
 </html>
 """
     with open(os.path.join(site_dir, "index.html"), "w", encoding="utf-8") as f:
         f.write(page)
     print(f"Wrote web page to {site_dir}")
+
+
+SITE_STYLE = """
+  :root { --bg:#f6f7f9; --card:#ffffff; --text:#1d2430; --muted:#5d6675; --line:#dde2e8; --accent:#2e86ab; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14181e; --card:#1d232b; --text:#e8ecf1; --muted:#9aa4b1; --line:#2c343e; --accent:#5fb3d6; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:40px 16px; }
+  h1 { font-size:1.5rem; margin:0 0 4px; }
+  .when { color:var(--muted); margin:0 0 24px; font-size:.95rem; }
+  .card { display:flex; flex-direction:column; gap:2px; padding:16px 18px; margin:0 0 12px;
+          background:var(--card); border:1px solid var(--line); border-left:4px solid var(--accent);
+          border-radius:8px; color:inherit; text-decoration:none; }
+  .card:hover { border-color:var(--accent); }
+  .t { font-weight:600; font-size:1.05rem; }
+  .s { color:var(--muted); font-size:.85rem; }
+  footer { color:var(--muted); font-size:.8rem; margin-top:28px; }
+  #stale { display:none; margin:0 0 20px; padding:14px 16px; border-radius:8px;
+           background:var(--card); border:1px solid var(--line); }
+  #stale p { margin:0 0 10px; }
+  #stale button { font:inherit; font-weight:600; padding:8px 16px; border-radius:6px;
+                  border:0; background:var(--accent); color:#fff; cursor:pointer; }
+  #stale button:disabled { opacity:.6; cursor:default; }
+  #msg { color:var(--muted); font-size:.9rem; margin-top:10px; }
+  .contact { margin:20px 0 0; }
+  .btn { display:inline-block; font-weight:700; padding:6px 14px; margin-left:4px; border-radius:6px;
+         background:var(--accent); color:#fff; text-decoration:none; }
+  .btn:hover { filter:brightness(1.1); }
+  form label { display:block; font-weight:600; font-size:.9rem; margin:14px 0 4px; }
+  form input, form textarea { width:100%; font:inherit; padding:9px 10px; border-radius:6px;
+         border:1px solid var(--line); background:var(--card); color:var(--text); }
+  form textarea { min-height:160px; resize:vertical; }
+  form button { font:inherit; font-weight:700; margin-top:16px; padding:9px 20px; border:0;
+         border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; }
+  form button:disabled { opacity:.6; cursor:default; }
+  .hp { position:absolute; left:-9999px; }
+  #status { margin-top:12px; font-size:.95rem; }
+  a.back { color:var(--accent); }
+"""
+
+
+def write_contact_page(site_dir: str, form_url: str, style: str):
+    """contact.html: Name, Email, Subject and Comments, posted to the Apps Script web app
+    (doPost in apps_script/Code.gs), which emails them. The recipient address lives in the
+    script's properties, not on this public page."""
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contact - Utah Avy Weather Reports</title>
+<style>{style}</style>
+</head>
+<body>
+<main>
+  <h1>Comments, Questions, Requests</h1>
+  <p class="when">Goes straight to Jonah. <a class="back" href="./">Back to the reports</a></p>
+  <form id="f" novalidate>
+    <label for="name">Name</label>
+    <input id="name" name="name" maxlength="100" required autocomplete="name">
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" maxlength="200" required autocomplete="email">
+    <label for="subject">Subject</label>
+    <input id="subject" name="subject" maxlength="150" required>
+    <label for="comments">Comments</label>
+    <textarea id="comments" name="comments" maxlength="5000" required></textarea>
+    <div class="hp" aria-hidden="true"><label for="website">Leave empty</label>
+      <input id="website" name="website" tabindex="-1" autocomplete="off"></div>
+    <button id="send" type="submit">Submit</button>
+    <div id="status" role="status"></div>
+  </form>
+</main>
+<script>
+(function () {{
+  var url = {json.dumps(form_url)};
+  var f = document.getElementById("f"), btn = document.getElementById("send"),
+      st = document.getElementById("status");
+  f.addEventListener("submit", function (ev) {{
+    ev.preventDefault();
+    var d = {{}};
+    ["name", "email", "subject", "comments", "website"].forEach(function (k) {{
+      d[k] = f.elements[k].value.trim(); }});
+    if (!d.name || !d.email || !d.subject || !d.comments) {{
+      st.textContent = "Please fill in all four boxes."; return; }}
+    if (!/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(d.email)) {{
+      st.textContent = "Please check the email address."; return; }}
+    btn.disabled = true; st.textContent = "Sending...";
+    fetch(url, {{ method: "POST", body: JSON.stringify(d),
+                  headers: {{ "Content-Type": "text/plain;charset=utf-8" }} }})
+      .then(function (r) {{ return r.json(); }})
+      .then(function (r) {{
+        st.textContent = r.message || (r.ok ? "Sent. Thanks!" : "Couldn't send.");
+        if (r.ok) f.reset(); else btn.disabled = false;
+      }})
+      .catch(function () {{ btn.disabled = false;
+        st.textContent = "Couldn't reach the form service. Try again in a minute."; }});
+  }});
+}})();
+</script>
+</body>
+</html>
+"""
+    with open(os.path.join(site_dir, "contact.html"), "w", encoding="utf-8") as fh:
+        fh.write(page)
 
 
 def email_reports(pdfs: list[str], to: str, now: dt.datetime, subject_suffix: str = ""):

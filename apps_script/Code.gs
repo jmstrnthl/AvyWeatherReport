@@ -10,7 +10,12 @@
  *            says whether its run emails the reports.
  *   doGet()  the web app behind the report page's "Refresh now" button. It starts a run
  *            only if the published reports are more than REFRESH_AFTER_HOURS old, so the
- *            button can't be used to spam runs.
+ *            button can't be used to spam runs. ?action=dl&f=pc counts a report download
+ *            (one counter per report per day; nothing about the visitor is kept); run
+ *            downloadStats() from the editor to see the counts.
+ *   doPost() the contact form (contact.html): emails Name, Email, Subject and Comments to
+ *            Script property CONTACT_TO (default: this script's own Google account), with
+ *            the subject "Utah Weather Report - <subject>". At most CONTACT_PER_HOUR a hour.
  *
  * Optional follow-on workflow: set Script properties FOLLOW_REPO ("owner/name") and
  * FOLLOW_WORKFLOW (e.g. "loading.yml"), and tick() also starts that workflow once in each
@@ -41,6 +46,8 @@ const MAX_TRIES_PER_SLOT = 3;        // ...at most this many times per slot
 const REFRESH_AFTER_HOURS = 7;       // the button only works when reports are older than this
 const BUTTON_COOLDOWN_MIN = 30;      // and at most once per this many minutes
 const BUTTON_SENDS_EMAIL = false;    // button runs update the website; set true to email too
+const CONTACT_PER_HOUR = 10;         // contact form emails allowed per hour (spam guard)
+const DOWNLOAD_KEEP_DAYS = 400;      // daily download counts kept this long
 const FOLLOW_GIVE_UP_HOURS = 1;      // start the follow-on run anyway this long after the slot
 
 
@@ -124,6 +131,7 @@ function cleanup_(props, keep) {   // forget slots older than two days
 // ------------------------------------------------------------------ refresh button
 function doGet(e) {
   const action = (e && e.parameter && e.parameter.action) || 'status';
+  if (action === 'dl') return countDownload_(String(e.parameter.f || ''));
   const st = readStatus_();
   const ageH = st ? (Date.now() - new Date(st.generated).getTime()) / 3600000 : null;
   const out = { age_hours: ageH === null ? null : Math.round(ageH * 10) / 10,
@@ -146,6 +154,83 @@ function doGet(e) {
   }
   return ContentService.createTextOutput(JSON.stringify(out))
       .setMimeType(ContentService.MimeType.JSON);
+}
+
+
+// ------------------------------------------------------------------ download counts
+function countDownload_(f) {
+  const ok = ['alta', 'pc', 'bcc', 'other'];
+  if (ok.indexOf(f) >= 0) {
+    const lock = LockService.getScriptLock();
+    if (lock.tryLock(5000)) {
+      try {
+        const props = PropertiesService.getScriptProperties();
+        const key = 'dl ' + Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+        const c = JSON.parse(props.getProperty(key) || '{}');
+        c[f] = (c[f] || 0) + 1;
+        props.setProperty(key, JSON.stringify(c));
+      } finally {
+        lock.releaseLock();
+      }
+    }
+  }
+  return ContentService.createTextOutput('{}').setMimeType(ContentService.MimeType.JSON);
+}
+
+/** Run from the editor: logs report downloads per day (newest first) and totals. */
+function downloadStats() {
+  const props = PropertiesService.getScriptProperties();
+  const cutoff = Utilities.formatDate(new Date(Date.now() - DOWNLOAD_KEEP_DAYS * 86400000), TZ, 'yyyy-MM-dd');
+  const days = props.getKeys().filter(k => k.indexOf('dl ') === 0).sort().reverse();
+  const total = {};
+  const lines = [];
+  for (const k of days) {
+    if (k.slice(3) < cutoff) { props.deleteProperty(k); continue; }
+    const c = JSON.parse(props.getProperty(k));
+    let sum = 0;
+    for (const f in c) { total[f] = (total[f] || 0) + c[f]; sum += c[f]; }
+    lines.push(k.slice(3) + '  total ' + sum + '  ' + JSON.stringify(c));
+  }
+  console.log(lines.length ? lines.join('\n') : 'No downloads counted yet');
+  console.log('All days: ' + JSON.stringify(total));
+}
+
+
+// ------------------------------------------------------------------ contact form
+function doPost(e) {
+  const reply = (ok, message) => ContentService.createTextOutput(JSON.stringify({ ok: ok, message: message }))
+      .setMimeType(ContentService.MimeType.JSON);
+  let d;
+  try { d = JSON.parse(e.postData.contents); } catch (err) { return reply(false, 'Bad request.'); }
+  const clip = (v, n) => String(v || '').trim().slice(0, n);
+  const name = clip(d.name, 100), email = clip(d.email, 200), subject = clip(d.subject, 150).replace(/[\r\n]+/g, ' ');
+  const comments = clip(d.comments, 5000);
+  if (clip(d.website, 100)) return reply(true, 'Sent. Thanks!');            // honeypot: a bot filled it
+  if (!name || !email || !subject || !comments) return reply(false, 'Please fill in all four boxes.');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return reply(false, 'Please check the email address.');
+
+  const props = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return reply(false, 'Busy. Try again in a minute.');
+  try {
+    const hourAgo = Date.now() - 3600000;
+    const sent = JSON.parse(props.getProperty('contact sent') || '[]').filter(t => t > hourAgo);
+    if (sent.length >= CONTACT_PER_HOUR) return reply(false, 'Too many messages right now. Try again later.');
+    const to = props.getProperty('CONTACT_TO') || Session.getEffectiveUser().getEmail();
+    MailApp.sendEmail({
+      to: to,
+      replyTo: email,
+      subject: 'Utah Weather Report - ' + subject,
+      body: 'From: ' + name + '\nEmail: ' + email + '\nSent: '
+            + Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm z')
+            + '\n\n' + comments + '\n\n(Sent from the Utah Avy Weather Reports contact form.)',
+    });
+    sent.push(Date.now());
+    props.setProperty('contact sent', JSON.stringify(sent));
+  } finally {
+    lock.releaseLock();
+  }
+  return reply(true, 'Sent. Thanks! Jonah will get back to you by email.');
 }
 
 
@@ -222,4 +307,7 @@ function checkSetup() {
   } else {
     console.log('No follow-on workflow set (FOLLOW_REPO / FOLLOW_WORKFLOW)');
   }
+  console.log('Contact form emails go to: ' + (props.getProperty('CONTACT_TO')
+              || Session.getEffectiveUser().getEmail() + ' (this account; set CONTACT_TO to change)'));
+  console.log('Contact form emails left today (Google quota): ' + MailApp.getRemainingDailyQuota());
 }

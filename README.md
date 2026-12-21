@@ -129,7 +129,7 @@ The same web app handles the landing page's contact form and counts report downl
 
 - **Contact form:** "Send Comments, Questions, Requests to Jonah **HERE!**" opens
   `contact.html` (Name, Email, Subject, Comments). Submitting it calls `doPost`, which
-  emails the message with the subject `Utah Weather Report - <subject>` and the sender's
+  emails the message with the subject `Utah Weather Report Response - <subject>` and the sender's
   address as Reply-To. It goes to Script property `CONTACT_TO`, or to the script's own
   Google account if that isn't set, so the address never appears on the public page. A
   hidden field catches simple bots, and at most 10 messages an hour are sent. Google allows

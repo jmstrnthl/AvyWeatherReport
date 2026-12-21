@@ -15,7 +15,7 @@
  *            downloadStats() from the editor to see the counts.
  *   doPost() the contact form (contact.html): emails Name, Email, Subject and Comments to
  *            Script property CONTACT_TO (default: this script's own Google account), with
- *            the subject "Utah Weather Report - <subject>". At most CONTACT_PER_HOUR a hour.
+ *            the subject "Utah Weather Report Response - <subject>". At most CONTACT_PER_HOUR a hour.
  *
  * Optional follow-on workflow: set Script properties FOLLOW_REPO ("owner/name") and
  * FOLLOW_WORKFLOW (e.g. "loading.yml"), and tick() also starts that workflow once in each
@@ -220,7 +220,7 @@ function doPost(e) {
     MailApp.sendEmail({
       to: to,
       replyTo: email,
-      subject: 'Utah Weather Report - ' + subject,
+      subject: 'Utah Weather Report Response - ' + subject,
       body: 'From: ' + name + '\nEmail: ' + email + '\nSent: '
             + Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm z')
             + '\n\n' + comments + '\n\n(Sent from the Utah Avy Weather Reports contact form.)',

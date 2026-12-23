@@ -4,8 +4,9 @@
  * GitHub's own schedule runs hours late, so this Google Apps Script starts the workflow
  * instead (a manual "workflow_dispatch" run, which GitHub starts within about a minute).
  *
- *   tick()   runs every 10 minutes (time trigger). After each slot in SLOTS (5:30 AM,
- *            7:30 AM and 7:30 PM Mountain) it starts a run if that slot's reports aren't
+ *   tick()   runs every 10 minutes (time trigger). After each report slot in SLOTS (5:30 AM,
+ *            7:30 AM and 7:30 PM Mountain; 5:30 PM is a follow-on-only slot, see below)
+ *            it starts a run if that slot's reports aren't
  *            published yet, and retries once if the run had a failed section. Each slot
  *            says whether its run emails the reports.
  *   doGet()  the web app behind the report page's "Refresh now" button. It starts a run
@@ -20,7 +21,8 @@
  * Optional follow-on workflow: set Script properties FOLLOW_REPO ("owner/name") and
  * FOLLOW_WORKFLOW (e.g. "loading.yml"), and tick() also starts that workflow once in each
  * slot marked follow: true, right after the slot's reports are published (or
- * FOLLOW_GIVE_UP_HOURS after the slot if they never are). The token needs Actions read/write on that repo too. The
+ * FOLLOW_GIVE_UP_HOURS after the slot if they never are). A slot with report: false only
+ * starts the follow-on workflow, at the slot time, and leaves the weather reports alone. The token needs Actions read/write on that repo too. The
  * names live in Script properties, not here, so they stay out of this public file.
  *
  * Setup (once): see "Reliable schedule and Refresh button" in the repository README.
@@ -34,10 +36,12 @@ const BRANCH = 'main';
 const STATUS_URL = 'https://jmstrnthl.github.io/AvyWeatherReport/status.json';
 const TZ = 'America/Denver';
 // Report times, Mountain time. email: email the weather reports; follow: also start the
-// follow-on workflow (see above) once this slot's reports are published.
+// follow-on workflow (see above) once this slot's reports are published; report: false =
+// no weather report at this slot, only the follow-on workflow (started right away).
 const SLOTS = [
   { h: 5,  m: 30, email: false, follow: true  },
   { h: 7,  m: 30, email: true,  follow: false },
+  { h: 17, m: 30, email: false, follow: true,  report: false },
   { h: 19, m: 30, email: true,  follow: false },
 ];
 const RETRY_AFTER_MIN = 60;          // start the slot's run again if nothing new after this
@@ -63,6 +67,10 @@ function tick() {
   const generated = st ? new Date(st.generated) : null;
   const fresh = generated && generated >= slot;
 
+  if (cfg.report === false) {                             // follow-on only: no weather report
+    if (cfg.follow) followOn_(props, slot, true, now);
+    return;
+  }
   if (cfg.follow) followOn_(props, slot, fresh, now);
   if (fresh && st.complete) return;                       // this slot is done
   if (runActive_()) return;                               // a run is going; wait for it

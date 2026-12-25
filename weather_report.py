@@ -172,6 +172,7 @@ SITES = {
         # Park City stations first, then Deer Valley
         stations=[("PC - SUMMIT", 9300, "PCT"),
                   ("PC - JUPITER", 10015, "PKC"),
+                  ("PC - LIMELITE", 9040, "PCLML"),
                   ("CV - TOMBSTONE", 8927, "PCM05"),
                   ("CV - DAYBREAK", 9240, "PCM06"),
                   ("CV - 9990", 9990, "PCM04"),

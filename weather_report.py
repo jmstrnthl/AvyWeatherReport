@@ -1879,16 +1879,17 @@ ROSE_BINS = [(1, 5), (5, 10), (10, 15), (15, 25), (25, np.inf)]
 ROSE_COLORS = ["#c6dbef", "#9ecae1", "#6baed6", "#3182bd", "#08519c"]
 
 
-def wind_rose(ax, obs: pd.DataFrame, hours: int = 24):
+def wind_rose(ax, obs: pd.DataFrame, hours: int = 24, compact: bool = False):
     """16-sector wind rose of the last `hours` of readings on polar axes `ax`. Bars are
     stacked by speed band and show % of readings; calm readings (< 1 mph) have no
-    direction, so they're counted separately."""
+    direction, so they're counted separately. compact: no title or speed legend."""
     ax.set_theta_zero_location("N")
     ax.set_theta_direction(-1)
     ax.set_xticks(np.deg2rad([0, 90, 180, 270]), ["N", "E", "S", "W"], fontsize=7)
     ax.tick_params(axis="x", pad=-2)
     ax.tick_params(axis="y", labelsize=5.5, colors=C_MUTED)
-    ax.set_title(f"Wind rose, last {hours} h", fontsize=9, weight="bold", pad=4)
+    if not compact:
+        ax.set_title(f"Wind rose, last {hours} h", fontsize=9, weight="bold", pad=4)
 
     recent = last_hours(obs, hours)
     recent = recent.dropna(subset=["wind", "wdir"]) if "wdir" in recent else recent.iloc[0:0]
@@ -1914,6 +1915,10 @@ def wind_rose(ax, obs: pd.DataFrame, hours: int = 24):
     ticks = np.linspace(0, top, 3)[1:]
     ax.set_yticks(ticks, [f"{v:.0f}%" for v in ticks])
     ax.set_rlabel_position(135)
+    if compact:
+        ax.text(0.5, -0.17, f"{n} readings, calm {calm / n:.0%}", transform=ax.transAxes,
+                ha="center", va="bottom", fontsize=6, color=C_MUTED)
+        return
     # speed legend in the lower-left corner of the rose, readings/calm in the lower right
     ax.legend(title="mph", loc="lower left", bbox_to_anchor=(-0.42, -0.2), fontsize=6,
               title_fontsize=6.5, frameon=False, handlelength=0.9, handleheight=0.7,
@@ -3205,13 +3210,14 @@ def _hourly_obs() -> dict[str, pd.DataFrame]:
 
 
 def _hourly_page(rep: Report, name: str, subtitle: str, obs: dict, hours: pd.DatetimeIndex, draw,
-                 stations=HOURLY_STATIONS, footnote: str = "", max_step: float = 0.32):
+                 stations=HOURLY_STATIONS, footnote: str = "", max_step: float = 0.32, finish=None):
     """One portrait page with a panel per station, all on the same hours. draw(fig, rect,
-    df) fills one panel and returns its bottom axes, or None when there's nothing to draw."""
+    df) fills one panel and returns its bottom axes, or a note when there's nothing to draw.
+    finish(fig), if given, runs once every panel is drawn and gets the footnote's space."""
     fig = plt.figure(figsize=PAGE)
     header(fig, f"{HOURLY_TITLE}: {name}", subtitle)
     top, bottom = 0.91, 0.05
-    if footnote:
+    if footnote or finish:
         bottom += 0.035
     step = min((top - bottom) / max(len(stations), 1), max_step)
     if footnote:
@@ -3243,6 +3249,8 @@ def _hourly_page(rep: Report, name: str, subtitle: str, obs: dict, hours: pd.Dat
                                         xytext=(3, 3), textcoords="offset points", fontsize=6.5,
                                         color=C_MUTED, zorder=9, path_effects=[
                                             patheffects.withStroke(linewidth=2, foreground="white")])
+    if finish:
+        finish(fig)
     rep.save(fig, section=name)
 
 
@@ -3295,7 +3303,9 @@ def _hourly_temp(fig, rect, df, y_top):
 def _hourly_wind(fig, rect, df, y_top):
     if df.empty or df.wind.isna().all():
         return "No wind readings in the last 24 hours"
-    ax = fig.add_axes(rect, gid="new")
+    x, y, _, h = rect
+    ax = fig.add_axes([x, y, 0.655, h], gid="new")
+    wind_rose(fig.add_axes([0.765, y + 0.004, 0.185, h - 0.018], projection="polar"), df, compact=True)
     ax.plot(df.index, df.gust, color=C_GUST, lw=1.3, marker="o", ms=2.2, label="Gust")
     ax.plot(df.index, df.wind, color=C_WIND, lw=1.8, marker="o", ms=2.6, label="Mean wind")
     peak = np.nanmax([df.wind.max(), df.gust.max(), 10])
@@ -3314,6 +3324,28 @@ def _hourly_wind(fig, rect, df, y_top):
         now += f"   ·   24 h peak gust {df.gust.max():.0f} at {df.gust.idxmax():%H:%M}"
     _hourly_now(fig, y_top, now)
     return ax
+
+
+def _hourly_roses(fig):
+    """Put the wind page's roses on one scale, set by the busiest direction of any station,
+    and add their shared speed key."""
+    roses = [a for a in fig.axes if a.name == "polar" and a.patches]
+    if not roses:
+        return
+    top = max(20, *(a.get_ylim()[1] / 1.08 for a in roses))
+    step = 10 if top <= 30 else 20 if top <= 80 else 25
+    ring = int(np.ceil(top / step)) * step
+    lim = ring if ring - top < step / 2 else top * 1.04
+    ticks = [v for v in range(step, ring + 1, step) if v <= lim]
+    for a in roses:
+        a.set_ylim(0, lim)
+        a.set_yticks(ticks, [f"{v}%" for v in ticks])
+    fig.legend([plt.Rectangle((0, 0), 1, 1, color=c) for c in ROSE_COLORS],
+               [f"{lo}–{hi:.0f}" if np.isfinite(hi) else f"{lo}+" for lo, hi in ROSE_BINS],
+               title="Wind roses: share of the last 24 hourly readings from each direction, shaded by "
+                     "mean wind (mph); all on the same scale",
+               loc="lower center", bbox_to_anchor=(0.5, 0.03), ncol=len(ROSE_BINS), fontsize=7.5,
+               title_fontsize=7.8, frameon=False)
 
 
 BOARD_NOISE = 0.15     # the new-snow sensor wobbles about 0.1 in; smaller gains count as none
@@ -3431,7 +3463,8 @@ def build_hourly(now: dt.datetime, outdir: str, site_dir: str = "") -> str:
         _hourly_page(rep, "Temperature and humidity",
                      f"{span}  ·  line: temperature  ·  bars: relative humidity", obs, hours, _hourly_temp)
         _hourly_page(rep, "Wind", f"{span}  ·  blue: mean wind  ·  orange: gust  ·  "
-                     "compass wedge: where the wind comes from", obs, hours, _hourly_wind)
+                     "compass wedge: where the wind comes from", obs, hours, _hourly_wind,
+                     max_step=0.205, finish=_hourly_roses)
         # weather.gov only lists a depth column for stations with a snow sensor
         snow = [st for st in HOURLY_STATIONS if "depth" in obs.get(st[2], ())]
         none = [n for n, _, sid in HOURLY_STATIONS if sid in obs and "depth" not in obs[sid]]

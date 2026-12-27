@@ -17,7 +17,14 @@ The newest reports are always at these links (updated after every scheduled run)
 - Alta: <https://jmstrnthl.github.io/AvyWeatherReport/alta.pdf>
 - Park City: <https://jmstrnthl.github.io/AvyWeatherReport/pc.pdf>
 - Big Cottonwood: <https://jmstrnthl.github.io/AvyWeatherReport/bcc.pdf>
+- PCMV - Hourly: <https://jmstrnthl.github.io/AvyWeatherReport/pcmv-hourly.pdf>
 - Run status: <https://jmstrnthl.github.io/AvyWeatherReport/status.json>
+
+**PCMV - Hourly** is a separate three-page report for PC - SUMMIT, PC - JUPITER, PC - LIMELITE
+and PC - TRAMWAY (`PCMSTR`), rebuilt about a quarter past every hour. Each page shows every
+hourly reading of the last 24 hours: temperature with relative humidity; mean wind and gusts
+with direction compasses; and snow depth (Summit and Jupiter only, the others have no snow
+sensor). It is only on the website, never emailed, and saves nothing in `data/`.
 
 ## What's in a report
 
@@ -73,6 +80,7 @@ a minute.
 | 5:30 PM | Optional follow-on workflow only (below); the weather reports are left alone |
 | Just after 7:30 AM and 7:30 PM | Reports built, published and emailed |
 | All three | The script starts a run if that slot's reports aren't published yet (checks every 10 minutes; tries again after an hour, up to 3 times). Slot times and which ones email are set in `SLOTS` at the top of `Code.gs` |
+| 15–20 minutes past every hour | PCMV - Hourly report only (`hourly-report.yml`, started by `hourlyTick`); website only |
 | 20 minutes after a run with a failed section | One retry (email subject gets `(updated)`) |
 | Anytime, from the web page | **Refresh now** button, shown when the reports are more than 7 hours old; updates the website (no email) |
 | Every 3 hours (GitHub schedule) | Backup only: builds if nothing was published for more than 13 hours, otherwise stops within seconds |
@@ -84,6 +92,12 @@ hour after the slot if they never are), and at 5:30 PM, a follow-on-only slot
 `FOLLOW_REPO` (`owner/name`) and `FOLLOW_WORKFLOW` (its file name, e.g. `loading.yml`), and
 give the token **Actions: Read and write** on that repository too. `checkSetup` reports
 whether the token reaches it.
+
+**Publishing.** Each GitHub Pages deployment replaces the whole site, so the daily and hourly
+workflows each save their part as an artifact (`site-main`, `site-hourly`), and
+`publish.yml` puts the newest of both online, one deployment at a time. The hourly
+workflow's own schedule is a backup: it builds only if the hourly report is over 100
+minutes old.
 
 Use **Actions → Daily weather report → Run workflow** for a manual run (it always builds
 and emails; the `email` and `subject_suffix` inputs change that).
@@ -112,7 +126,9 @@ Each run:
    asks for permission the first time: **Review permissions** → your account → **Advanced →
    Go to Avy report scheduler** (it is your own script) → **Allow**. The log should say
    `token works`.
-5. **Timer.** Choose `installTrigger` → **Run** (adds the every-10-minutes check).
+5. **Timer.** Choose `installTrigger` → **Run** (adds the every-10-minutes check, and the
+   every-5-minutes check for the hourly report). Run it again if you update from a version
+   without `hourlyTick`.
 6. **Button.** **Deploy → New deployment** → type **Web app**; Execute as **Me**; Who has
    access **Anyone** → **Deploy**, and copy the **Web app URL**.
 7. **Tell GitHub the button's address.** Repository **Settings → Secrets and variables →
@@ -210,6 +226,7 @@ python weather_report.py [options]
 | `--outdir FOLDER` | Where to write the PDFs (default `reports/` next to the script) |
 | `--days N` | Station history window in days (default 30; weather.gov serves at most 30) |
 | `--site-dir FOLDER` | Also write the web page: `alta.pdf`, `pc.pdf`, `bcc.pdf`, `index.html` and `status.json` (used by GitHub Pages) |
+| `--hourly` | Build only the PCMV - Hourly report; with `--site-dir`, also write `pcmv-hourly.pdf` and `hourly.json` there |
 | `--email-to ADDRESSES` | Email the PDFs to these comma-separated addresses (or set `EMAIL_TO`); needs `SMTP_USER` and `SMTP_PASSWORD` |
 | `--email-subject-suffix TEXT` | Added to the email subject, e.g. `(updated)` |
 | `--publish-dir FOLDER` | After a full run, copy the PDFs here and **delete every other file in it**. Defaults to the Ski Patrol Google Drive folder; `--publish-dir ""` turns it off |

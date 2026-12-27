@@ -1,0 +1,56 @@
+# Publishes the website. Called by daily-report.yml and hourly-report.yml, not run by itself.
+#
+# Every GitHub Pages deployment replaces the whole site, and two workflows each build only
+# part of it. So each one saves its part as an artifact (site-main: the page and the three
+# reports; site-hourly: the PCMV - Hourly report), and this puts the newest of both online.
+# One deployment runs at a time, so neither workflow can bring back the other's old files.
+name: Publish website
+
+on:
+  workflow_call:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: publish-website
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Collect the newest reports from both workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          LIVE: https://jmstrnthl.github.io/AvyWeatherReport
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          newest() {  # newest unexpired artifact called $1 from main, unzipped into _site
+            local id
+            id=$(gh api "repos/$REPO/actions/artifacts?name=$1&per_page=30" --jq \
+              '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main")]
+               | max_by(.created_at) | .id // empty')
+            [ -n "$id" ] || return 1
+            echo "$1: artifact $id"
+            gh api "repos/$REPO/actions/artifacts/$id/zip" > "$1.zip"
+            unzip -qo "$1.zip" -d _site
+          }
+          if ! newest site-main; then
+            echo "No saved main site yet; keeping the one that is online"
+            for f in index.html status.json contact.html alta.pdf pc.pdf bcc.pdf; do
+              curl -fsS --retry 3 -o "_site/$f" "$LIVE/$f?t=$(date +%s)"
+            done
+          fi
+          newest site-hourly || echo "No hourly report yet"
+          test -s _site/index.html && test -s _site/status.json
+          ls -la _site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site/
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

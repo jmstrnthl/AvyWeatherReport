@@ -1,0 +1,86 @@
+# Builds the PCMV - Hourly report (temperature and humidity, wind, snow depth for Summit,
+# Jupiter, Limelite and Tramway) and publishes it at
+#   https://jmstrnthl.github.io/AvyWeatherReport/pcmv-hourly.pdf
+# It is never emailed and saves nothing in data/.
+#
+# The Apps Script (apps_script/Code.gs, hourlyTick) starts it about a quarter past every
+# hour. The schedule below is only a backup: it builds only if the published hourly report is
+# more than 100 minutes old, and stops within seconds otherwise.
+name: PCMV hourly report
+
+on:
+  schedule:
+    - cron: "50 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hourly-report
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide whether to build (backup schedule only builds when the report is stale)
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          URL: https://jmstrnthl.github.io/AvyWeatherReport/hourly.json
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, os, time, urllib.request
+          run, why = True, "started by hand or by the Apps Script"
+          if os.environ["EVENT"] == "schedule":
+              try:
+                  with urllib.request.urlopen(f"{os.environ['URL']}?t={int(time.time())}", timeout=30) as r:
+                      made = dt.datetime.fromisoformat(json.load(r)["generated"])
+                  age = dt.datetime.now(dt.timezone.utc) - made
+                  run, why = age > dt.timedelta(minutes=100), f"backup: hourly report is {age} old"
+              except Exception as e:
+                  why = f"backup: couldn't read hourly.json ({e})"
+          print(("Building" if run else "Skipping") + f" - {why}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"run={'true' if run else 'false'}\n")
+          PY
+
+      - if: steps.decide.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - if: steps.decide.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install Python packages and headless Chromium
+        if: steps.decide.outputs.run == 'true'
+        run: |
+          pip install -q -r requirements.txt
+          python -m playwright install --with-deps chromium-headless-shell
+
+      - name: Build the hourly report
+        if: steps.decide.outputs.run == 'true'
+        run: python weather_report.py --hourly --site-dir _hourly
+
+      - name: Keep it for publish.yml
+        if: steps.decide.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-hourly
+          path: _hourly/
+          retention-days: 3
+
+  pages:
+    needs: build
+    if: needs.build.outputs.run == 'true'
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/publish.yml

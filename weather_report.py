@@ -1951,7 +1951,7 @@ def hour_axis(ax):
     ax.tick_params(axis="y", labelsize=7)
 
 
-def nws_observations(stid: str, days: int) -> pd.DataFrame:
+def nws_observations(stid: str, days: int, rh: bool = False) -> pd.DataFrame:
     """Observations from the public NWS API (api.weather.gov), no key needed.
 
     It keeps roughly the last 7 days and, for these mesonet stations, usually has
@@ -1987,6 +1987,8 @@ def nws_observations(stid: str, days: int) -> pd.DataFrame:
                        "wind": [val(p, "windSpeed") for p in rows],
                        "gust": [val(p, "windGust") for p in rows],
                        "wdir": [val(p, "windDirection") for p in rows]}, index=idx)
+    if rh:
+        df["rh"] = [val(p, "relativeHumidity") for p in rows]
     return df[~df.index.duplicated()].sort_index()
 
 
@@ -2003,7 +2005,7 @@ _TABLE_JS = """() => {
 }"""
 
 
-def scrape_wrh(stids: list[str], days: int) -> dict[str, pd.DataFrame]:
+def scrape_wrh(stids: list[str], days: int, rh: bool = False) -> dict[str, pd.DataFrame]:
     """Read the hourly observation table that weather.gov's station timeseries page
     (https://www.weather.gov/wrh/timeseries?site=<ID>) draws in the browser. The table
     is built by JavaScript, so this drives headless Chromium through Playwright.
@@ -2034,7 +2036,7 @@ def scrape_wrh(stids: list[str], days: int) -> dict[str, pd.DataFrame]:
                               wait_until="networkidle", timeout=90_000)
                     page.wait_for_selector("#OBS_DATA tr:nth-child(3)", timeout=60_000)
                     rows = page.evaluate(_TABLE_JS)
-                    _WRH_CACHE[(stid, days)] = _parse_wrh_table(rows, now)
+                    _WRH_CACHE[(stid, days)] = _parse_wrh_table(rows, now, rh)
                     break
                 except Exception as e:
                     print(f"  weather.gov scrape failed for {stid} (attempt {attempt}): {e}",
@@ -2045,7 +2047,7 @@ def scrape_wrh(stids: list[str], days: int) -> dict[str, pd.DataFrame]:
     return {s: _WRH_CACHE[(s, days)] for s in stids if _WRH_CACHE.get((s, days)) is not None}
 
 
-def _parse_wrh_table(rows: list[list[str]], now: dt.datetime) -> pd.DataFrame:
+def _parse_wrh_table(rows: list[list[str]], now: dt.datetime, rh: bool = False) -> pd.DataFrame:
     hdr = [re.sub(r"\s+", " ", h) for h in rows[0]]
 
     def col(prefix):
@@ -2054,6 +2056,7 @@ def _parse_wrh_table(rows: list[list[str]], now: dt.datetime) -> pd.DataFrame:
     i_t, i_temp, i_dir, i_spd, i_gst = (col("Date/Time"), col("Temp."), col("Wind Direction"),
                                         col("Wind Speed"), col("Wind Gust"))
     i_depth, i_snow6 = col("Snow Depth"), col("Snowfall 6 Hour")  # only some stations
+    i_rh = col("Relative Humidity")
     if i_t is None or i_temp is None:
         raise RuntimeError(f"unexpected table columns: {hdr}")
 
@@ -2086,9 +2089,12 @@ def _parse_wrh_table(rows: list[list[str]], now: dt.datetime) -> pd.DataFrame:
             wdir = np.nan
         depth = num(r[i_depth]) if i_depth is not None and i_depth < len(r) else np.nan
         snow6 = num(r[i_snow6]) if i_snow6 is not None and i_snow6 < len(r) else np.nan
-        recs.append((ts, num(r[i_temp]), spd, gst, wdir, depth, snow6))
+        hum = num(r[i_rh]) if i_rh is not None and i_rh < len(r) else np.nan
+        recs.append((ts, num(r[i_temp]), spd, gst, wdir, depth, snow6, hum))
     df = pd.DataFrame(recs, columns=["time", "temp", "wind", "gust", "wdir", "depth",
-                                     "snow6"]).set_index("time")
+                                     "snow6", "rh"]).set_index("time")
+    if not rh:
+        df = df.drop(columns="rh")
     if df[["depth", "snow6"]].isna().all().all():
         df = df.drop(columns=["depth", "snow6"])  # station doesn't measure snow
     df.index = df.index.tz_localize(TZ, ambiguous="NaT", nonexistent="shift_forward")
@@ -3127,6 +3133,202 @@ def link_contents(path: str, jpeg_pages: list[int] = ()):
         os.replace(tmp, path)
 
 
+# --------------------------------------------------------------------------- PCMV - Hourly
+HOURLY_TITLE = "PCMV - Hourly"
+HOURLY_PDF = "pcmv-hourly.pdf"      # fixed name on the website
+HOURLY_HOURS = 25                   # readings shown: now and the 24 hours before
+HOURLY_STATIONS = [("PC - SUMMIT", 9300, "PCT"), ("PC - JUPITER", 10015, "PKC"),
+                   ("PC - LIMELITE", 9040, "PCLML"), ("PC - TRAMWAY", 8640, "PCMSTR")]
+
+
+def _hourly_obs() -> dict[str, pd.DataFrame]:
+    """The last two days for each station, with humidity, one row per clock hour (hours
+    without a reading are blank): weather.gov's table, else the NWS API."""
+    ids = [sid for _, _, sid in HOURLY_STATIONS]
+    try:
+        got = {k: v for k, v in scrape_wrh(ids, 1, rh=True).items() if not v.empty}
+    except Exception as e:
+        print(f"  weather.gov scraping unavailable ({e})", file=sys.stderr)
+        got = {}
+    for sid in ids:
+        if sid not in got:
+            try:
+                df = nws_observations(sid, 2, rh=True)
+                if not df.empty:
+                    got[sid] = df
+            except Exception as e:
+                print(f"  NWS API failed for {sid}: {e}", file=sys.stderr)
+    out = {}
+    for sid, df in got.items():
+        df = df.copy()
+        df.index = df.index.tz_convert("UTC").floor("h")
+        df = df[~df.index.duplicated(keep="first")]  # the reading nearest the hour
+        out[sid] = df.asfreq("h").tz_convert(TZ)
+    return out
+
+
+def _hourly_page(rep: Report, name: str, subtitle: str, obs: dict, hours: pd.DatetimeIndex, draw,
+                 stations=HOURLY_STATIONS, footnote: str = ""):
+    """One portrait page with a panel per station, all on the same hours. draw(fig, rect,
+    df) fills one panel and returns its bottom axes, or None when there's nothing to draw."""
+    fig = plt.figure(figsize=PAGE)
+    header(fig, f"{HOURLY_TITLE}: {name}", subtitle)
+    top, bottom = 0.91, 0.05
+    step = min((top - bottom) / max(len(stations), 1), 0.32)
+    if footnote:
+        fig.text(0.07, top - len(stations) * step - 0.01, footnote, fontsize=9, color=C_MUTED, va="top")
+    for i, (label, elev, sid) in enumerate(stations):
+        y1 = top - i * step
+        fig.text(0.07, y1 - 0.004, f"{label}  ({elev:,} ft)", fontsize=10.5, weight="bold",
+                 color=C_TEXT, va="top")
+        df = obs.get(sid)
+        df = df.reindex(hours) if df is not None else pd.DataFrame()
+        rect = [0.07, y1 - step + 0.030, 0.88, step - 0.056]
+        note = draw(fig, rect, df, y1 - 0.004)
+        if isinstance(note, str):
+            fig.text(0.51, y1 - step / 2, note, ha="center", va="center", fontsize=9, color=C_MUTED)
+            continue
+        for ax in fig.axes:
+            if ax.get_gid() == "new":
+                ax.set_gid(None)
+                ax.set_xlim(hours[0] - pd.Timedelta(minutes=40), hours[-1] + pd.Timedelta(minutes=40))
+                ax.set_xticks(hours[::2] if len(hours) % 2 else hours[1::2])
+                ax.xaxis.set_major_formatter(mdates.DateFormatter("%H", tz=TZ))
+                ax.tick_params(labelsize=7, length=2)
+                ax.tick_params(axis="x", labelbottom=ax is note)
+                for h in hours[1:]:
+                    if h.hour == 0:  # midnight
+                        ax.axvline(h, color="#8a8a8a", lw=0.8, ls="--", zorder=1)
+                        if ax is note:
+                            ax.annotate(f"{h:%a %b} {h.day}", (h, 0), xycoords=("data", "axes fraction"),
+                                        xytext=(3, 3), textcoords="offset points", fontsize=6.5,
+                                        color=C_MUTED)
+    rep.save(fig, section=name)
+
+
+def _hour_values(ax, s: pd.Series, color, dy: float, fmt="{:.0f}", size=6.8):
+    for t, v in s.dropna().items():
+        ax.annotate(fmt.format(v), (t, v), xytext=(0, dy), textcoords="offset points", ha="center",
+                    va="bottom" if dy > 0 else "top", fontsize=size, color=color, zorder=8,
+                    path_effects=[patheffects.withStroke(linewidth=1.8, foreground="white")])
+
+
+def _hourly_now(fig, y, text):
+    fig.text(0.95, y, text, fontsize=8.5, color=C_TEXT, ha="right", va="top")
+
+
+def _latest(df: pd.DataFrame, col: str):
+    """(row, 'HH:MM') of the newest hour that has `col`."""
+    r = df.dropna(subset=[col])
+    return r.iloc[-1], f"{r.index[-1]:%H:%M}"
+
+
+def _hourly_temp(fig, rect, df, y_top):
+    if df.empty or df.temp.isna().all():
+        return "No temperature readings in the last 24 hours"
+    x, y, w, h = rect
+    ax = fig.add_axes([x, y + h * 0.36, w, h * 0.64], gid="new")
+    ax.plot(df.index, df.temp, color=C_WARM, lw=1.6, marker="o", ms=2.6)
+    lo, hi = df.temp.min(), df.temp.max()
+    pad = max(hi - lo, 8) * 0.22
+    ax.set_ylim(lo - pad * 0.6, hi + pad * 1.4)
+    if ax.get_ylim()[0] < 32 < ax.get_ylim()[1]:
+        ax.axhline(32, color=C_COOL, lw=0.9, ls=":", zorder=1)
+    _hour_values(ax, df.temp, C_WARM, 4)
+    ax.set_ylabel("Temp °F", fontsize=7.5)
+    ax2 = fig.add_axes([x, y, w, h * 0.29], gid="new")
+    rh = df.rh if "rh" in df else pd.Series(np.nan, index=df.index)
+    ax2.bar(rh.index, rh, width=0.7 / 24, color=C_COOL, alpha=0.35)
+    ax2.set_ylim(0, 135)
+    ax2.set_yticks([0, 50, 100])
+    _hour_values(ax2, rh, "#1f6584", 1.5)
+    ax2.set_ylabel("RH %", fontsize=7.5)
+    r, at = _latest(df, "temp")
+    now = f"{at}: {r.temp:.0f}°F"
+    if "rh" in r and np.isfinite(r.rh):
+        now += f", {r.rh:.0f}% RH"
+    _hourly_now(fig, y_top, f"{now}   ·   24 h low {lo:.0f}°, high {hi:.0f}°")
+    return ax2
+
+
+def _hourly_wind(fig, rect, df, y_top):
+    if df.empty or df.wind.isna().all():
+        return "No wind readings in the last 24 hours"
+    ax = fig.add_axes(rect, gid="new")
+    ax.plot(df.index, df.gust, color=C_GUST, lw=1.3, marker="o", ms=2.2, label="Gust")
+    ax.plot(df.index, df.wind, color=C_WIND, lw=1.8, marker="o", ms=2.6, label="Mean wind")
+    peak = np.nanmax([df.wind.max(), df.gust.max(), 10])
+    ax.set_ylim(-peak * 0.12, peak * 1.42)  # room for value labels below and compasses above
+    ax.set_yticks([t for t in ax.get_yticks() if 0 <= t <= peak * 1.1])
+    _hour_values(ax, df.gust, "#a9540c", 4)
+    _hour_values(ax, df.wind, "#2f6690", -4)
+    wind_dir_glyphs(ax, df.index, df.wdir.where(df.wind > 0).to_numpy(float), y=0.93, size=75)
+    ax.set_ylabel("mph", fontsize=7.5)
+    r, at = _latest(df, "wind")
+    now = f"{at}: "
+    if np.isfinite(r.wdir) and r.wind > 0:
+        now += list(COMPASS)[int(round(r.wdir / 22.5)) % 16] + " "
+    now += f"{r.wind:.0f} mph" + (f", gust {r.gust:.0f}" if np.isfinite(r.gust) else "")
+    if df.gust.notna().any():
+        now += f"   ·   24 h peak gust {df.gust.max():.0f} at {df.gust.idxmax():%H:%M}"
+    _hourly_now(fig, y_top, now)
+    return ax
+
+
+def _hourly_depth(fig, rect, df, y_top):
+    if df.empty:
+        return "No readings in the last 24 hours"
+    if "depth" not in df or df.depth.isna().all():
+        return "No snow depth readings in the last 24 hours"
+    ax = fig.add_axes(rect, gid="new")
+    lo, hi = df.depth.min(), df.depth.max()
+    pad = max(hi - lo, 3) * 0.3
+    ax.set_ylim(max(0, lo - pad), hi + pad)
+    ax.fill_between(df.index, ax.get_ylim()[0], df.depth, color=C_COOL, alpha=0.15, lw=0)
+    ax.plot(df.index, df.depth, color=C_COOL, lw=1.8, marker="o", ms=2.6)
+    _hour_values(ax, df.depth, "#1f6584", 4, "{:.1f}", 6.4)
+    ax.set_ylabel("Depth, in", fontsize=7.5)
+    d = df.depth.dropna()
+    span = round((d.index[-1] - d.index[0]).total_seconds() / 3600)
+    _hourly_now(fig, y_top, f"{d.index[-1]:%H:%M}: {d.iloc[-1]:.1f} in   ·   "
+                            f"{d.iloc[-1] - d.iloc[0]:+.1f} in over {span} h")
+    return ax
+
+
+def build_hourly(now: dt.datetime, outdir: str, site_dir: str = "") -> str:
+    """The PCMV - Hourly PDF: temperature with humidity, wind, and snow depth for the last
+    24 hours, a page each. site_dir: also write it there under its fixed name, with
+    hourly.json (when it was built) for the web page's card."""
+    obs = _hourly_obs()
+    if not obs:
+        sys.exit("No station returned any readings; hourly report not written")
+    # Same hours for every station, ending at the newest reading of any of them
+    end = min(max(df.index.max() for df in obs.values()), pd.Timestamp(now).floor("h"))
+    hours = pd.date_range(end=end.tz_convert("UTC"), periods=HOURLY_HOURS, freq="h").tz_convert(TZ)
+    span = f"Hourly readings, {hours[0]:%a %H:%M} to {hours[-1]:%a %H:%M %Z}"
+    out = os.path.join(outdir, f"pcmv_hourly_{now:%Y%m%d_%H%M}.pdf")
+    with PdfPages(out) as pdf:
+        rep = Report(pdf, generated=now, label=HOURLY_TITLE)
+        _hourly_page(rep, "Temperature and humidity",
+                     f"{span}  ·  line: temperature  ·  bars: relative humidity", obs, hours, _hourly_temp)
+        _hourly_page(rep, "Wind", f"{span}  ·  blue: mean wind  ·  orange: gust  ·  "
+                     "compass wedge: where the wind comes from", obs, hours, _hourly_wind)
+        # weather.gov only lists a depth column for stations with a snow sensor
+        snow = [st for st in HOURLY_STATIONS if "depth" in obs.get(st[2], ())]
+        none = [n for n, _, sid in HOURLY_STATIONS if sid in obs and "depth" not in obs[sid]]
+        _hourly_page(rep, "Snow depth", f"{span}  ·  each panel has its own scale", obs, hours,
+                     _hourly_depth, snow, f"No snow depth from {' or '.join(none)}." if none else "")
+        pdf.infodict()["Title"] = HOURLY_TITLE
+    missing = [n for n, _, sid in HOURLY_STATIONS if sid not in obs]
+    print(f"Wrote {out}" + (f" (no data: {', '.join(missing)})" if missing else ""))
+    if site_dir:
+        os.makedirs(site_dir, exist_ok=True)
+        shutil.copy2(out, os.path.join(site_dir, HOURLY_PDF))
+        with open(os.path.join(site_dir, "hourly.json"), "w", encoding="utf-8") as f:
+            json.dump({"generated": now.isoformat(), "latest": end.isoformat(), "missing": missing}, f)
+    return out
+
+
 # --------------------------------------------------------------------------- main
 def write_report(site: Site, sections: list, out: str, now: dt.datetime, doc_title: str,
                  make_title) -> list[tuple[str, str]]:
@@ -3280,6 +3482,9 @@ def main(argv=None):
     ap.add_argument("--sky-units", choices=["pct", "wm2"], default="pct",
                     help="Sky panel sunlight line: pct = %% of clear sky (default), "
                          "wm2 = W/m2 (daily: daylight average; 24 h: hourly)")
+    ap.add_argument("--hourly", action="store_true",
+                    help="build only the 3-page PCMV - Hourly report (never emailed); with "
+                         "--site-dir, also write it there for the web page")
     ap.add_argument("--sky-backfill", action="store_true",
                     help="download any missing GOES-18 sky hours back to the season start "
                          "(--season-start) into data/goes_sky.csv, then exit")
@@ -3293,6 +3498,9 @@ def main(argv=None):
     os.makedirs(args.outdir, exist_ok=True)
     overrides = dict(s.split("=", 1) for s in args.stid)
     sites = list(SITES.values()) if args.site == "all" else [SITES[args.site]]
+
+    if args.hourly:
+        return [build_hourly(now, args.outdir, args.site_dir)]
 
     if args.sky_backfill:
         start = season_start_date(now.date(), args.season_start)
@@ -3384,6 +3592,21 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: st
     }});
   }})();
   </script>"""
+    # The hourly report is built by its own workflow, so its card reads its time from
+    # hourly.json in the browser, and stays hidden if there is no hourly report
+    hourly_html = f"""<a class="card" id="hourly" data-dl="hourly" href="{HOURLY_PDF}" style="display:none">
+    <span class="t">{HOURLY_TITLE}</span><span class="s" id="hourly-when"></span></a>
+  <script>
+  fetch("hourly.json?t=" + Date.now()).then(function (r) {{ if (!r.ok) throw 0; return r.json(); }})
+    .then(function (d) {{
+      var a = document.getElementById("hourly"), g = new Date(d.generated);
+      a.href = "{HOURLY_PDF}?v=" + g.getTime();
+      document.getElementById("hourly-when").textContent =
+        "Summit, Jupiter, Limelite, Tramway \u00b7 updated " + g.toLocaleString("en-US",
+          {{ timeZone: "America/Denver", weekday: "short", hour: "numeric", minute: "2-digit" }});
+      a.style.display = "";
+    }}).catch(function () {{}});
+  </script>"""
     contact_html = extra_js = ""
     if refresh_url:
         contact_html = ('<p class="contact">Send Comments, Questions, Requests to Jonah '
@@ -3415,8 +3638,10 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: st
   <p class="when">Generated {htmlmod.escape(stamp)}</p>
   {refresh_html}
   {"".join(rows)}
+  {hourly_html}
   {contact_html}
-  <footer>Updated about 5:30 AM, 7:30 AM and 7:30 PM Mountain time. Sources: Utah Avalanche
+  <footer>Updated about 5:30 AM, 7:30 AM and 7:30 PM Mountain time; {HOURLY_TITLE} about a
+  quarter past every hour. Sources: Utah Avalanche
   Center, NWS Salt Lake City, University of Utah, NCEI and weather.gov station observations.</footer>
 </main>
 {extra_js}

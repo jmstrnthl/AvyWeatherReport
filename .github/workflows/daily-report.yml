@@ -116,11 +116,13 @@ jobs:
           --refresh-url "${{ vars.REFRESH_URL }}"
 
       # Published even if only the email failed (the page is written before emailing)
-      - name: Package the web page for GitHub Pages
+      - name: Keep the web page for publish.yml
         if: always() && steps.decide.outputs.run == 'true' && hashFiles('_site/index.html') != ''
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
+          name: site-main
           path: _site/
+          retention-days: 30
 
       - name: Keep the PDFs and log as a downloadable artifact
         if: always() && steps.decide.outputs.run == 'true'
@@ -146,16 +148,11 @@ jobs:
           fi
 
   pages:
-    # Puts the newest reports at the fixed links above
+    # Puts the newest reports at the fixed links above, next to the newest hourly report
     needs: report
     if: always() && needs.report.result != 'cancelled' && needs.report.outputs.run == 'true'
-    runs-on: ubuntu-latest
     permissions:
+      actions: read
       pages: write
       id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@v4
+    uses: ./.github/workflows/publish.yml

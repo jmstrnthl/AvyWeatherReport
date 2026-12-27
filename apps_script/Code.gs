@@ -9,6 +9,8 @@
  *            it starts a run if that slot's reports aren't
  *            published yet, and retries once if the run had a failed section. Each slot
  *            says whether its run emails the reports.
+ *   hourlyTick()  runs every 5 minutes. Once an hour, from HOURLY_MINUTE past, it starts the
+ *            PCMV - Hourly report (hourly-report.yml; website only, never emailed).
  *   doGet()  the web app behind the report page's "Refresh now" button. It starts a run
  *            only if the published reports are more than REFRESH_AFTER_HOURS old, so the
  *            button can't be used to spam runs. ?action=dl&f=pc counts a report download
@@ -32,6 +34,8 @@
 
 const REPO = 'jmstrnthl/AvyWeatherReport';
 const WORKFLOW = 'daily-report.yml';
+const HOURLY_WORKFLOW = 'hourly-report.yml';
+const HOURLY_MINUTE = 15;            // start the hourly report this many minutes past the hour
 const BRANCH = 'main';
 const STATUS_URL = 'https://jmstrnthl.github.io/AvyWeatherReport/status.json';
 const TZ = 'America/Denver';
@@ -88,6 +92,17 @@ function tick() {
   }
   props.setProperty(key, JSON.stringify(state));
   cleanup_(props, slot);
+}
+
+// The PCMV - Hourly report: one run per clock hour, started 15-20 minutes past.
+function hourlyTick() {
+  const now = new Date();
+  if (now.getUTCMinutes() < HOURLY_MINUTE) return;
+  const props = PropertiesService.getScriptProperties();
+  const hour = now.toISOString().slice(0, 13);            // e.g. 2026-12-27T02 (UTC)
+  if (props.getProperty('hourly last') === hour) return;  // already started this hour
+  dispatch_({}, null, HOURLY_WORKFLOW);                   // throws if refused; tried again in 5 min
+  props.setProperty('hourly last', hour);
 }
 
 // The optional follow-on workflow (Script properties FOLLOW_REPO, FOLLOW_WORKFLOW): once
@@ -167,7 +182,7 @@ function doGet(e) {
 
 // ------------------------------------------------------------------ download counts
 function countDownload_(f) {
-  const ok = ['alta', 'pc', 'bcc', 'other'];
+  const ok = ['alta', 'pc', 'bcc', 'hourly', 'other'];
   if (ok.indexOf(f) >= 0) {
     const lock = LockService.getScriptLock();
     if (lock.tryLock(5000)) {
@@ -286,13 +301,14 @@ function dispatch_(inputs, repo, workflow) {
 
 
 // ------------------------------------------------------------------ setup helpers
-/** Run once from the editor: adds the every-10-minutes trigger for tick(). */
+/** Run once from the editor: adds the triggers for tick() and hourlyTick(). */
 function installTrigger() {
   for (const t of ScriptApp.getProjectTriggers()) {
-    if (t.getHandlerFunction() === 'tick') ScriptApp.deleteTrigger(t);
+    if (['tick', 'hourlyTick'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
   }
   ScriptApp.newTrigger('tick').timeBased().everyMinutes(10).create();
-  console.log('tick() will run every 10 minutes');
+  ScriptApp.newTrigger('hourlyTick').timeBased().everyMinutes(5).create();
+  console.log('tick() will run every 10 minutes, hourlyTick() every 5');
 }
 
 /** Run from the editor to check the token and settings without starting anything. */
@@ -303,6 +319,10 @@ function checkSetup() {
   console.log('GitHub workflow lookup: HTTP ' + r.getResponseCode()
               + (r.getResponseCode() === 200 ? ' (token works)' : ' ' + r.getContentText()));
   console.log('Run in progress: ' + runActive_());
+  const hr = github_('/actions/workflows/' + HOURLY_WORKFLOW);
+  console.log('Hourly workflow lookup: HTTP ' + hr.getResponseCode());
+  console.log('Hourly trigger installed: ' + ScriptApp.getProjectTriggers()
+              .some(t => t.getHandlerFunction() === 'hourlyTick'));
   const ls = latestSlot_(new Date());
   console.log('Latest report slot: ' + ls.time + ' (email ' + ls.cfg.email
               + ', follow-on ' + ls.cfg.follow + ')');

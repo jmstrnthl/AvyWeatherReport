@@ -2056,7 +2056,7 @@ def _parse_wrh_table(rows: list[list[str]], now: dt.datetime, rh: bool = False) 
     i_t, i_temp, i_dir, i_spd, i_gst = (col("Date/Time"), col("Temp."), col("Wind Direction"),
                                         col("Wind Speed"), col("Wind Gust"))
     i_depth, i_snow6 = col("Snow Depth"), col("Snowfall 6 Hour")  # only some stations
-    i_rh = col("Relative Humidity")
+    i_rh, i_board = col("Relative Humidity"), col("Snow Interval")  # hourly report only
     if i_t is None or i_temp is None:
         raise RuntimeError(f"unexpected table columns: {hdr}")
 
@@ -2090,11 +2090,12 @@ def _parse_wrh_table(rows: list[list[str]], now: dt.datetime, rh: bool = False) 
         depth = num(r[i_depth]) if i_depth is not None and i_depth < len(r) else np.nan
         snow6 = num(r[i_snow6]) if i_snow6 is not None and i_snow6 < len(r) else np.nan
         hum = num(r[i_rh]) if i_rh is not None and i_rh < len(r) else np.nan
-        recs.append((ts, num(r[i_temp]), spd, gst, wdir, depth, snow6, hum))
+        board = num(r[i_board]) if i_board is not None and i_board < len(r) else np.nan
+        recs.append((ts, num(r[i_temp]), spd, gst, wdir, depth, snow6, hum, board))
     df = pd.DataFrame(recs, columns=["time", "temp", "wind", "gust", "wdir", "depth",
-                                     "snow6", "rh"]).set_index("time")
+                                     "snow6", "rh", "board"]).set_index("time")
     if not rh:
-        df = df.drop(columns="rh")
+        df = df.drop(columns=["rh", "board"])
     if df[["depth", "snow6"]].isna().all().all():
         df = df.drop(columns=["depth", "snow6"])  # station doesn't measure snow
     df.index = df.index.tz_localize(TZ, ambiguous="NaT", nonexistent="shift_forward")
@@ -2222,6 +2223,8 @@ class RangeFile(io.RawIOBase):
 STATION_LATLON = {
     "PKC": (40.60934, -111.55298),   # PC - JUPITER
     "PCT": (40.625, -111.530),       # PC - SUMMIT
+    "PCLML": (40.64467, -111.54321),   # PC - LIMELITE
+    "PCMSTR": (40.63729, -111.51999),  # PC - TRAMWAY
 }
 
 
@@ -2843,12 +2846,14 @@ def _wind_words(rd: dict) -> str:
 
 
 def station_map_section(rep: Report, site: Site, section: str = "Station map",
-                        obs_source=None):
+                        obs_source=None, cover: tuple | None = None):
     """Map page: the area's weather stations and forecast points on shaded terrain with
     40 ft contours, the NWS grid cell each forecast comes from, each station's latest
     wind and temperature, and a location table. obs_source: a function returning this
     run's fresh observations {stid: df} (the same download the station pages use), or
-    None to use the saved data."""
+    None to use the saved data. cover: (title, table header, table rows) for the PCMV -
+    Hourly cover: a larger, closer map without the forecast grid, over that table."""
+    box = [0.06, 0.335, 0.88, 0.565] if cover else MAP_BOX
     stations = [(name, elev, sid, *_station_latlon(sid)) for name, elev, sid in site.stations]
     at_station = {pt.stid for pt in site.points if pt.stid}
     free_points = [pt for pt in site.points if not pt.stid]
@@ -2858,9 +2863,9 @@ def station_map_section(rep: Report, site: Site, section: str = "Station map",
     # map frame: everything plus padding, widened to the map box's shape
     lat0 = (min(lats) + max(lats)) / 2
     km_lat, km_lon = 111.32, 111.32 * np.cos(np.radians(lat0))
-    w_km = max((max(lons) - min(lons)) * km_lon + 2 * MAP_PAD_KM, MAP_MIN_KM)
+    w_km = max((max(lons) - min(lons)) * km_lon + 2 * MAP_PAD_KM, 6 if cover else MAP_MIN_KM)
     h_km = (max(lats) - min(lats)) * km_lat + 2 * MAP_PAD_KM
-    shape = (MAP_BOX[2] * PAGE[0]) / (MAP_BOX[3] * PAGE[1])
+    shape = (box[2] * PAGE[0]) / (box[3] * PAGE[1])
     w_km, h_km = max(w_km, h_km * shape), max(h_km, w_km / shape)
     cx, cy = (min(lons) + max(lons)) / 2, lat0
     X0, X1 = cx - w_km / 2 / km_lon, cx + w_km / 2 / km_lon
@@ -2898,21 +2903,28 @@ def station_map_section(rep: Report, site: Site, section: str = "Station map",
         return groups[g]
 
     fig = plt.figure(figsize=PAGE, dpi=MAP_DPI)  # images are stored at the figure's dpi
-    fig.text(0.06, 0.955, f"Station map — {site.title}", fontsize=15, weight="bold", color=C_TEXT)
-    fig.text(0.06, 0.937, "Weather stations and NWS forecast points on shaded terrain · contours every "
-             "40 ft (heavier every 200 ft, labeled every 1,000 ft)\n"
-             "Dashed squares: the 2.5 km NWS forecast grid cells the forecasts come from "
-             "(NWS grid X,Y)\n" + obs_note, fontsize=7.2, color=C_MUTED, va="top")
-    ax = fig.add_axes(MAP_BOX)
+    if cover:
+        fig.text(0.06, 0.955, cover[0], fontsize=15, weight="bold", color=C_TEXT)
+        fig.text(0.06, 0.937, obs_note + "\nContours every 40 ft (heavier every 200 ft, labeled every "
+                 "1,000 ft)", fontsize=7.2, color=C_MUTED, va="top")
+    else:
+        fig.text(0.06, 0.955, f"Station map — {site.title}", fontsize=15, weight="bold", color=C_TEXT)
+        fig.text(0.06, 0.937, "Weather stations and NWS forecast points on shaded terrain · contours every "
+                 "40 ft (heavier every 200 ft, labeled every 1,000 ft)\n"
+                 "Dashed squares: the 2.5 km NWS forecast grid cells the forecasts come from "
+                 "(NWS grid X,Y)\n" + obs_note, fontsize=7.2, color=C_MUTED, va="top")
+    ax = fig.add_axes(box)
     ax.imshow(_terrain_image(X0, X1, Y0, Y1, km_lon), extent=[X0, X1, Y0, Y1],
               origin="upper", interpolation="none", zorder=0)
 
     labels = []
     barbs = []  # (lon, lat, bearing) so labels keep clear of the barbs
     for name, elev, sid, lat, lon in stations:
+        cell = "—"
         try:
-            cell, ring = nws_cell(lat, lon)
-            cells[cell] = ring
+            if not cover:
+                cell, ring = nws_cell(lat, lon)
+                cells[cell] = ring
         except Exception as e:
             print(f"  no NWS grid cell for {sid}: {e}", file=sys.stderr)
             cell = "—"
@@ -2994,10 +3006,10 @@ def station_map_section(rep: Report, site: Site, section: str = "Station map",
                                        [max(x, ex) + 3 * pt, max(y, ey) + 3 * pt]]))
     _place_labels(ax, labels, avoid)
 
-    lg = fig.add_axes([0.06, 0.342, 0.88, 0.05])
+    lg = fig.add_axes([0.06, 0.255 if cover else 0.342, 0.88, 0.05])
     lg.axis("off")
-    x, y1, y2 = 0.0, 0.78, 0.22  # row 1: markers; row 2: wind barb key
-    for g, col in groups.items():
+    x, y1, y2 = 0.0, 0.78, 0.6 if cover else 0.22  # row 1: markers; row 2: wind barb key
+    for g, col in ({} if cover else groups).items():
         lg.scatter([x + 0.01], [y1], marker="^", s=55, color=col, ec="white", lw=0.8)
         lg.text(x + 0.025, y1, f"{MAP_GROUPS.get(g, g) + ' s' if g else 'S'}tation",
                 fontsize=6.8, va="center")
@@ -3019,11 +3031,13 @@ def station_map_section(rep: Report, site: Site, section: str = "Station map",
     lg.set_xlim(0, 1)
     lg.set_ylim(0, 1)
 
-    tb = fig.add_axes([0.06, 0.1, 0.88, 0.24])
+    tb = fig.add_axes([0.06, 0.01 if cover else 0.1, 0.88, 0.24])
     tb.axis("off")
     xs = [0.0, 0.33, 0.43, 0.53, 0.72, 0.84]
-    for xx, h in zip(xs, ["Location", "ID", "Elev (ft)", "Lat, lon", "NWS grid cell",
-                          "Forecast saved as"]):
+    heads = ["Location", "ID", "Elev (ft)", "Lat, lon", "NWS grid cell", "Forecast saved as"]
+    if cover:
+        xs, heads, rows = [0.0, 0.2, 0.3, 0.39, 0.48, 0.57, 0.74, 0.86], cover[1], cover[2]
+    for xx, h in zip(xs, heads):
         tb.text(xx, 0.96, h, fontsize=7.2, weight="bold", va="top")
     tb.plot([0, 1], [0.9, 0.9], color="#bbbbbb", lw=0.6)
     for i, r in enumerate(rows):
@@ -3032,8 +3046,9 @@ def station_map_section(rep: Report, site: Site, section: str = "Station map",
                     color=C_TEXT if xx == 0 else C_MUTED)
     tb.set_xlim(0, 1)
     tb.set_ylim(0, 1)
-    fig.text(0.06, 0.075, f"Terrain: AWS Terrain Tiles (USGS 3DEP-based), zoom {TERRAIN_ZOOM} "
-             "(~7 m), lightly smoothed for contours.  Grid cells: api.weather.gov.",
+    fig.text(0.06, 0.04 if cover else 0.075,
+             f"Terrain: AWS Terrain Tiles (USGS 3DEP-based), zoom {TERRAIN_ZOOM} (~7 m), lightly "
+             "smoothed for contours." + ("" if cover else "  Grid cells: api.weather.gov."),
              fontsize=6, color=C_MUTED)
     rep.save(fig, section)
     rep.jpeg_pages.append(rep.page_no)
@@ -3137,8 +3152,8 @@ def link_contents(path: str, jpeg_pages: list[int] = ()):
 HOURLY_TITLE = "PCMV - Hourly"
 HOURLY_PDF = "pcmv-hourly.pdf"      # fixed name on the website
 HOURLY_HOURS = 25                   # readings shown: now and the 24 hours before
-HOURLY_STATIONS = [("PC - SUMMIT", 9300, "PCT"), ("PC - JUPITER", 10015, "PKC"),
-                   ("PC - LIMELITE", 9040, "PCLML"), ("PC - TRAMWAY", 8640, "PCMSTR")]
+HOURLY_STATIONS = [("PC - TRAMWAY", 8640, "PCMSTR"), ("PC - LIMELITE", 9040, "PCLML"),
+                   ("PC - SUMMIT", 9300, "PCT"), ("PC - JUPITER", 10015, "PKC")]  # low to high
 
 
 def _hourly_obs() -> dict[str, pd.DataFrame]:
@@ -3168,15 +3183,17 @@ def _hourly_obs() -> dict[str, pd.DataFrame]:
 
 
 def _hourly_page(rep: Report, name: str, subtitle: str, obs: dict, hours: pd.DatetimeIndex, draw,
-                 stations=HOURLY_STATIONS, footnote: str = ""):
+                 stations=HOURLY_STATIONS, footnote: str = "", max_step: float = 0.32):
     """One portrait page with a panel per station, all on the same hours. draw(fig, rect,
     df) fills one panel and returns its bottom axes, or None when there's nothing to draw."""
     fig = plt.figure(figsize=PAGE)
     header(fig, f"{HOURLY_TITLE}: {name}", subtitle)
     top, bottom = 0.91, 0.05
-    step = min((top - bottom) / max(len(stations), 1), 0.32)
     if footnote:
-        fig.text(0.07, top - len(stations) * step - 0.01, footnote, fontsize=9, color=C_MUTED, va="top")
+        bottom += 0.035
+    step = min((top - bottom) / max(len(stations), 1), max_step)
+    if footnote:
+        fig.text(0.07, top - len(stations) * step - 0.004, footnote, fontsize=7.8, color=C_MUTED, va="top")
     for i, (label, elev, sid) in enumerate(stations):
         y1 = top - i * step
         fig.text(0.07, y1 - 0.004, f"{label}  ({elev:,} ft)", fontsize=10.5, weight="bold",
@@ -3202,7 +3219,8 @@ def _hourly_page(rep: Report, name: str, subtitle: str, obs: dict, hours: pd.Dat
                         if ax is note:
                             ax.annotate(f"{h:%a %b} {h.day}", (h, 0), xycoords=("data", "axes fraction"),
                                         xytext=(3, 3), textcoords="offset points", fontsize=6.5,
-                                        color=C_MUTED)
+                                        color=C_MUTED, zorder=9, path_effects=[
+                                            patheffects.withStroke(linewidth=2, foreground="white")])
     rep.save(fig, section=name)
 
 
@@ -3238,6 +3256,7 @@ def _hourly_temp(fig, rect, df, y_top):
     ax.set_ylabel("Temp °F", fontsize=7.5)
     ax2 = fig.add_axes([x, y, w, h * 0.29], gid="new")
     rh = df.rh if "rh" in df else pd.Series(np.nan, index=df.index)
+    ax2.set_axisbelow(True)
     ax2.bar(rh.index, rh, width=0.7 / 24, color=C_COOL, alpha=0.35)
     ax2.set_ylim(0, 135)
     ax2.set_yticks([0, 50, 100])
@@ -3275,29 +3294,101 @@ def _hourly_wind(fig, rect, df, y_top):
     return ax
 
 
+BOARD_NOISE = 0.15     # the new-snow sensor wobbles about 0.1 in; smaller gains count as none
+BOARD_CLEARED = 0.3    # a drop of at least this, to nearly nothing, means the board was cleared
+
+
+def board_snowfall(board: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """(snowfall per hour, cleared?) from the hourly new-snow board readings. Snowfall is the
+    gain since the hour before; blank for an hour when the board was cleared (what fell in it
+    can't be told) or when either reading is missing."""
+    gain = board.diff()
+    cleared = (gain <= -BOARD_CLEARED + 1e-6) & (board <= 0.2 + 1e-6)
+    fall = gain.where(gain >= BOARD_NOISE, 0.0).where(gain.notna() & ~cleared)
+    return fall, cleared
+
+
 def _hourly_depth(fig, rect, df, y_top):
     if df.empty:
         return "No readings in the last 24 hours"
     if "depth" not in df or df.depth.isna().all():
         return "No snow depth readings in the last 24 hours"
-    ax = fig.add_axes(rect, gid="new")
+    x, y, w, h = rect
+    ax = fig.add_axes([x, y + h * 0.64, w, h * 0.36], gid="new")
     lo, hi = df.depth.min(), df.depth.max()
     pad = max(hi - lo, 3) * 0.3
     ax.set_ylim(max(0, lo - pad), hi + pad)
     ax.fill_between(df.index, ax.get_ylim()[0], df.depth, color=C_COOL, alpha=0.15, lw=0)
     ax.plot(df.index, df.depth, color=C_COOL, lw=1.8, marker="o", ms=2.6)
     _hour_values(ax, df.depth, "#1f6584", 4, "{:.1f}", 6.4)
-    ax.set_ylabel("Depth, in", fontsize=7.5)
+    ax.set_ylabel("Total depth, in", fontsize=7.5)
+
+    board = df.board if "board" in df else pd.Series(np.nan, index=df.index)
+    fall, cleared = board_snowfall(board)
+    ax2 = fig.add_axes([x, y + h * 0.31, w, h * 0.27], gid="new")
+    ax2.fill_between(df.index, 0, board, color=C_DIR, alpha=0.15, lw=0)
+    ax2.plot(df.index, board, color=C_DIR, lw=1.6, marker="o", ms=2.4)
+    ax2.set_ylim(0, max(board.max() if board.notna().any() else 0, 1) * 1.3)
+    _hour_values(ax2, board, "#64418f", 4, "{:.1f}", 6.4)
+    ax2.set_ylabel("New snow, in", fontsize=7.5)
+    ax3 = fig.add_axes([x, y, w, h * 0.25], gid="new")
+    ax3.set_axisbelow(True)
+    ax3.bar(fall.index, fall, width=0.7 / 24, color=C_MEAN, alpha=0.8)
+    ax3.set_ylim(0, max(fall.max() if fall.notna().any() else 0, 1) * 1.3)
+    _hour_values(ax3, fall[fall > 0], C_MEAN, 1.5, "{:.1f}", 6.8)
+    for t in cleared.index[cleared]:
+        ax3.annotate("cleared", (t, 0), xytext=(0, 3), textcoords="offset points", rotation=90,
+                     ha="center", va="bottom", fontsize=6, color=C_MUTED)
+    ax3.set_ylabel("Snowfall, in/h", fontsize=7.5)
+    if board.isna().all():
+        for a in (ax2, ax3):
+            a.text(0.5, 0.5, "no new-snow readings", transform=a.transAxes, ha="center", va="center",
+                   fontsize=8, color=C_MUTED)
     d = df.depth.dropna()
     span = round((d.index[-1] - d.index[0]).total_seconds() / 3600)
-    _hourly_now(fig, y_top, f"{d.index[-1]:%H:%M}: {d.iloc[-1]:.1f} in   ·   "
-                            f"{d.iloc[-1] - d.iloc[0]:+.1f} in over {span} h")
-    return ax
+    now = f"{d.index[-1]:%H:%M}: {d.iloc[-1]:.1f} in deep ({d.iloc[-1] - d.iloc[0]:+.1f} in {span} h)"
+    if board.notna().any():
+        now += f"  ·  {board.dropna().iloc[-1]:.1f} in new"
+    if fall.max() > 0:
+        now += f"  ·  peak {fall.max():.1f} in/h at {fall.idxmax():%H:%M}"
+    _hourly_now(fig, y_top, now)
+    return ax3
+
+
+def _hourly_cover(rep: Report, obs: dict):
+    """Cover page: the station map with each station's current wind and temperature."""
+    fresh, rows = {}, []
+    for name, elev, sid in HOURLY_STATIONS:
+        df = obs.get(sid)
+        if df is None:
+            rows.append((name, f"{elev:,}", "no readings"))
+            continue
+        # Part of the newest hour can arrive late: if it has no wind yet, use the hour before
+        df = df.dropna(subset=["temp", "wind"], how="all")
+        if len(df) > 1 and pd.isna(df.wind.iloc[-1]) and pd.notna(df.wind.iloc[-2]):
+            df = df.iloc[:-1]
+        fresh[sid] = df
+        if df.empty:
+            rows.append((name, f"{elev:,}", "no readings"))
+            continue
+        r = df.iloc[-1]
+        val = lambda k, f: f.format(r[k]) if k in r and pd.notna(r[k]) else "—"
+        wind = "—"
+        if pd.notna(r.wind):
+            wind = _wind_words({"wind": r.wind, "gust": None if pd.isna(r.gust) else r.gust,
+                                "wdir": None if pd.isna(r.wdir) else r.wdir})
+        rows.append((name, f"{elev:,}", f"{df.index[-1]:%H:%M}", val("temp", "{:.0f}°F"),
+                     val("rh", "{:.0f}%"), wind, val("depth", "{:.1f} in"), val("board", "{:.1f} in")))
+    site = Site(key="hourly", title=HOURLY_TITLE, file_prefix="pcmv_hourly", points=[],
+                plume_station="", plume_name="", stations=HOURLY_STATIONS, history_label="")
+    station_map_section(rep, site, "Current conditions", lambda: fresh, cover=(
+        f"{HOURLY_TITLE}: Current conditions",
+        ["Station", "Elev (ft)", "Time", "Temp", "RH", "Wind", "Snow depth", "New snow"], rows))
 
 
 def build_hourly(now: dt.datetime, outdir: str, site_dir: str = "") -> str:
-    """The PCMV - Hourly PDF: temperature with humidity, wind, and snow depth for the last
-    24 hours, a page each. site_dir: also write it there under its fixed name, with
+    """The PCMV - Hourly PDF: a cover map, then temperature with humidity, wind, and snow depth for the last
+    24 hours, a page each (snow: depth, new snow, snowfall per hour). site_dir: also write it there under its fixed name, with
     hourly.json (when it was built) for the web page's card."""
     obs = _hourly_obs()
     if not obs:
@@ -3309,6 +3400,12 @@ def build_hourly(now: dt.datetime, outdir: str, site_dir: str = "") -> str:
     out = os.path.join(outdir, f"pcmv_hourly_{now:%Y%m%d_%H%M}.pdf")
     with PdfPages(out) as pdf:
         rep = Report(pdf, generated=now, label=HOURLY_TITLE)
+        try:
+            _hourly_cover(rep, obs)
+        except Exception as e:  # e.g. terrain download down: the readings still go out
+            traceback.print_exc()
+            plt.close("all")
+            error_page(rep, "Current conditions map", f"{type(e).__name__}: {e}")
         _hourly_page(rep, "Temperature and humidity",
                      f"{span}  ·  line: temperature  ·  bars: relative humidity", obs, hours, _hourly_temp)
         _hourly_page(rep, "Wind", f"{span}  ·  blue: mean wind  ·  orange: gust  ·  "
@@ -3316,9 +3413,15 @@ def build_hourly(now: dt.datetime, outdir: str, site_dir: str = "") -> str:
         # weather.gov only lists a depth column for stations with a snow sensor
         snow = [st for st in HOURLY_STATIONS if "depth" in obs.get(st[2], ())]
         none = [n for n, _, sid in HOURLY_STATIONS if sid in obs and "depth" not in obs[sid]]
-        _hourly_page(rep, "Snow depth", f"{span}  ·  each panel has its own scale", obs, hours,
-                     _hourly_depth, snow, f"No snow depth from {' or '.join(none)}." if none else "")
+        foot = ("New snow: the new-snow board's reading, back to zero when it is cleared.  Snowfall: "
+                f"its gain since the hour\nbefore (under {BOARD_NOISE:.2f} in counts as none; blank for an "
+                "hour when the board was cleared).")
+        if none:
+            foot += f"\nNo snow sensor data from {' or '.join(none)}."
+        _hourly_page(rep, "Snow", f"{span}  ·  total depth, new snow and snowfall per hour",
+                     obs, hours, _hourly_depth, snow, foot, max_step=0.43)
         pdf.infodict()["Title"] = HOURLY_TITLE
+    link_contents(out, rep.jpeg_pages)  # stores the map as JPEG
     missing = [n for n, _, sid in HOURLY_STATIONS if sid not in obs]
     print(f"Wrote {out}" + (f" (no data: {', '.join(missing)})" if missing else ""))
     if site_dir:
@@ -3483,7 +3586,7 @@ def main(argv=None):
                     help="Sky panel sunlight line: pct = %% of clear sky (default), "
                          "wm2 = W/m2 (daily: daylight average; 24 h: hourly)")
     ap.add_argument("--hourly", action="store_true",
-                    help="build only the 3-page PCMV - Hourly report (never emailed); with "
+                    help="build only the 4-page PCMV - Hourly report (never emailed); with "
                          "--site-dir, also write it there for the web page")
     ap.add_argument("--sky-backfill", action="store_true",
                     help="download any missing GOES-18 sky hours back to the season start "
@@ -3602,7 +3705,7 @@ def build_site(pdfs: list[str], site_dir: str, now: dt.datetime, refresh_url: st
       var a = document.getElementById("hourly"), g = new Date(d.generated);
       a.href = "{HOURLY_PDF}?v=" + g.getTime();
       document.getElementById("hourly-when").textContent =
-        "Summit, Jupiter, Limelite, Tramway \u00b7 updated " + g.toLocaleString("en-US",
+        "Tramway, Limelite, Summit, Jupiter \u00b7 updated " + g.toLocaleString("en-US",
           {{ timeZone: "America/Denver", weekday: "short", hour: "numeric", minute: "2-digit" }});
       a.style.display = "";
     }}).catch(function () {{}});

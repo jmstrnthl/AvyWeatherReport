@@ -20,11 +20,14 @@ The newest reports are always at these links (updated after every scheduled run)
 - PCMV - Hourly: <https://jmstrnthl.github.io/AvyWeatherReport/pcmv-hourly.pdf>
 - Run status: <https://jmstrnthl.github.io/AvyWeatherReport/status.json>
 
-**PCMV - Hourly** is a separate three-page report for PC - SUMMIT, PC - JUPITER, PC - LIMELITE
-and PC - TRAMWAY (`PCMSTR`), rebuilt about a quarter past every hour. Each page shows every
-hourly reading of the last 24 hours: temperature with relative humidity; mean wind and gusts
-with direction compasses; and snow depth (Summit and Jupiter only, the others have no snow
-sensor). It is only on the website, never emailed, and saves nothing in `data/`.
+**PCMV - Hourly** is a separate four-page report for PC - TRAMWAY (`PCMSTR`), PC - LIMELITE,
+PC - SUMMIT and PC - JUPITER (lowest to highest), rebuilt about a quarter past every hour. The cover
+is a topographic map with each station's current wind barb and temperature, and a table of
+current readings. The other pages show every hourly reading of the last 24 hours: temperature with relative humidity; mean wind and gusts
+with direction compasses; and snow (Summit and Jupiter only, the others have no snow sensor):
+total depth, new snow on the board (weather.gov's "Snow Interval", which returns to zero when
+the board is cleared), and snowfall per hour, the board's gain since the hour before. Gains
+under 0.15 in are sensor wobble and count as none; an hour when the board was cleared is blank. It is only on the website, never emailed, and saves nothing in `data/`.
 
 ## What's in a report
 

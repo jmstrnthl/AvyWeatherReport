@@ -1,5 +1,5 @@
-# Builds the PCMV - Hourly report (temperature and humidity, wind, snow depth for Summit,
-# Jupiter, Limelite and Tramway) and publishes it at
+# Builds the PCMV - Hourly report (temperature and humidity, wind, snow depth for Tramway,
+# Limelite, Summit and Jupiter) and publishes it at
 #   https://jmstrnthl.github.io/AvyWeatherReport/pcmv-hourly.pdf
 # It is never emailed and saves nothing in data/.
 #

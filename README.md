@@ -55,9 +55,9 @@ under 0.15 in are sensor wobble and count as none; an hour when the board was cl
    are shown when the forecast table includes them.
 6. **Ensemble plumes** – University of Utah GEFS-downscaled "Utah Snow Ensemble" plume and the
    RRFS hourly snow ensemble plume for the area's plume site.
-7. **NCEI co-op page** – daily high/low, snowfall and snow depth from the area's NCEI co-op
-   station (found with the HOMR API), plus a nearby station's 6-hour snowfall and hourly snow
-   depth.
+7. **Snow history** – 30 days of hourly snow depth and new snow per day (the gains on each
+   station's new-snow board) from the stations with working snow sensors, plus the area's NCEI
+   co-op observer (about a week late) when it can be downloaded.
 8. **Station history** (one page per station) – 30-day daily temperature (box-and-whisker,
    colored by the day's steepest 2-hour warming), wind speed, a **Sky** panel (GOES-18 satellite,
    30 days: cloud thickness as optical depth τ, and sunlight reaching the ground as % of a
@@ -266,7 +266,7 @@ python weather_report.py --season --season-start 11-01
 Writes `reports/<area>_season_report_<start>_<today>.pdf` for each area, covering the season
 start to today, with **history only** (no forecasts):
 
-- the NCEI co-op page for the whole season;
+- the snow page for the whole season (new snow from when the board readings were first saved);
 - every station page, built from the saved station data in `data/` (no scraping), with the
   season-long charts only, including the Sky panel from the saved satellite data (run
   `--sky-backfill` once early in the season to fill it from the season start);
@@ -319,7 +319,7 @@ readings GitHub has collected.
 
 ## Configuration
 
-Areas, forecast points, stations, plume sites, NCEI stations and snow stations are set in the
+Areas, forecast points, stations, plume sites, snow stations and NCEI co-ops are set in the
 `SITES` block near the top of `weather_report.py`. Each area is one `Site(...)` entry, so
 adding a forecast point or station is a one-line change.
 
@@ -330,7 +330,7 @@ adding a forecast point or station is a one-line change.
 - NWS API: <https://api.weather.gov>
 - weather.gov station timeseries: <https://www.weather.gov/wrh/timeseries>
 - University of Utah ensemble plumes: <https://weather.utah.edu>
-- NCEI HOMR and Access Data Service: <https://www.ncei.noaa.gov/access/homr/api>
+- NCEI Access Data Service: <https://www.ncei.noaa.gov/access/services/data/v1>
 - GOES-18 Cloud Optical Depth (ABI-L2-CODC) and Downward Shortwave Radiation (ABI-L2-DSRF),
   NOAA Open Data on AWS: `noaa-goes18` bucket
 - Synoptic Data (optional): <https://synopticdata.com>

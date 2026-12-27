@@ -23,18 +23,16 @@ Forecast sections (scraped; the avalanche and AFD sections are shared by all rep
   * UAC avalanches reported in the Salt Lake region over the past 7 days
 
 History sections:
-  * NCEI co-op station (Alta: ALTA, GHCND:USC00420072; Park City: PARK CITY,
-    GHCND:USC00426644; Big Cottonwood: SILVER LAKE BRIGHTON, GHCND:USC00427846):
-    the station is looked up with the HOMR API
-    (https://www.ncei.noaa.gov/access/homr/api, station *metadata* only) and its daily
-    data comes from the NCEI Access Data Service: max/min temperature, new snow and
-    snow depth (no wind). NCEI data lag days to a couple of weeks.
+  * Snow: 30 days of hourly snow depth and new snow per day from the stations with
+    working snow sensors (Alta: COLLINS; Park City: PC - SUMMIT, PC - JUPITER,
+    CV - DAYBREAK; Big Cottonwood: SPRUCES), plus the area's NCEI co-op observer
+    (NCEI Access Data Service, days to weeks late) when it can be downloaded.
   * Mesonet stations (Alta: ALTA - BASE, COLLINS, TOP OF COLLINS, MOUNT BALDY,
     LCC - CARDIFF PEAK; Park City: DV - BURNS, DV - EMPIRE PEAK; Big Cottonwood:
     SOLITUDE HONEYCOMB PEAK, REYNOLDS PEAK, SPRUCES): 30-day daily
     temperature, wind speed and wind direction candlesticks, plus the last 24 hours of
     hourly temperature and wind/gusts and a 24-hour wind rose.
-    NCEI/HOMR doesn't carry these stations. Sources, tried in order per station:
+    Sources, tried in order per station:
       1. the weather.gov station timeseries page (https://www.weather.gov/wrh/timeseries),
          read with headless Chromium via Playwright, since the table is drawn by
          JavaScript. Full hourly data for up to 30 days (the page's limit is 720 h).
@@ -99,7 +97,6 @@ AFD_URL = ("https://forecast.weather.gov/product.php?site=SLC&issuedby=SLC&produ
            "&format=CI&version=1&glossary=1")
 PLUME_PAGE = "https://weather.utah.edu/index.php"
 
-HOMR_SEARCH = "https://www.ncei.noaa.gov/access/homr/services/station/search"
 NCEI_DATA = "https://www.ncei.noaa.gov/access/services/data/v1"
 
 SYNOPTIC_BASE = "https://api.synopticdata.com/v2"
@@ -139,8 +136,8 @@ class Site:
     plume_name: str
     stations: list[tuple]       # (display name, elevation ft, station ID) for history
     history_label: str
-    ncei_ghcnd: str | None = None  # NCEI co-op station (GHCN-Daily ID) for the NCEI page
-    snow_station: tuple | None = None  # (name, elev ft, ID) whose snow joins the NCEI page
+    snow_stations: tuple = ()   # IDs (from stations) with snow sensors, for the snow page
+    coop: tuple | None = None   # (name, GHCN-Daily ID) of the NCEI co-op on the snow page
     # also archive the NWS forecast for each station's own grid cell (no report pages), to
     # compare forecast with observed wind station by station
     archive_station_forecasts: bool = False
@@ -159,8 +156,8 @@ SITES = {
                   ("ALTA - TOP OF COLLINS", 10443, "ALT"),
                   ("ALTA - MOUNT BALDY", 11066, "AMB"),
                   ("LCC - CARDIFF PEAK", 10059, "IFF")],
-        history_label="Alta stations", ncei_ghcnd="USC00420072",   # ALTA co-op
-        snow_station=("ALTA - COLLINS", 9662, "CLN")),
+        history_label="Alta stations",
+        snow_stations=("CLN",), coop=("Alta", "USC00420072")),
     "pc": Site(
         key="pc", title="Park City & Deer Valley", file_prefix="pc_weather_report",
         # Summit and Jupiter forecasts are at those weather stations (each in its own
@@ -180,8 +177,8 @@ SITES = {
                   ("DV - EMPIRE PEAK", 9570, "EMPUT")],
         archive_station_forecasts=True,
         history_label="Park City / Deer Valley stations",
-        ncei_ghcnd="USC00426644",   # PARK CITY co-op, 6,900 ft
-        snow_station=("DV - BURNS", 7333, "DVE")),
+        # DV - BURNS also has a snow sensor, but its readings are too erratic to use
+        snow_stations=("PCT", "PKC", "PCM06"), coop=("Park City", "USC00426644")),
     "bcc": Site(
         key="bcc", title="Big Cottonwood Canyon", file_prefix="bcc_weather_report",
         # forecasts and stations in increasing elevation
@@ -193,8 +190,7 @@ SITES = {
                   ("REYNOLDS PEAK", 9400, "REY"),
                   ("SOLITUDE HONEYCOMB PEAK", 10488, "SOLHP")],
         history_label="Big Cottonwood stations",
-        ncei_ghcnd="USC00427846",   # SILVER LAKE BRIGHTON co-op
-        snow_station=("SPRUCES", 7400, "SPC")),
+        snow_stations=("SPC",), coop=("Silver Lake Brighton", "USC00427846")),
 }
 
 PAGE = (8.5, 11)  # portrait letter
@@ -1613,10 +1609,8 @@ def direction_chart(ax, daily: pd.DataFrame, title: str, width=0.62):
     _mean_legend(ax, C_DIR, "25th–75th percentile", "10th–90th percentile")
 
 
-# --------------------------------------------------------------------------- history: NCEI / HOMR
+# --------------------------------------------------------------------------- history: snow
 C_COOP_SNOW, C_STN_SNOW = "#2e86ab", "#e07a1f"  # co-op = blue, mesonet station = orange
-
-
 def snow_qc(obs: pd.DataFrame) -> tuple[pd.Series, pd.Series, int, int]:
     """Station snow depth and 6-h snowfall with sensor spikes removed: depth more than 8 in
     from its 25-hour running median (catches glitches lasting several hours), and 6-h
@@ -1631,107 +1625,133 @@ def snow_qc(obs: pd.DataFrame) -> tuple[pd.Series, pd.Series, int, int]:
     return depth, snow6, int(bad_d.sum()), int(bad_s.sum())
 
 
-def ncei_section(rep: Report, days: int, ghcnd: str, snow_station: tuple | None = None,
-                 saved_only: bool = False):
-    """NCEI co-op page. saved_only: take the station's snow data from data/ instead of
-    scraping weather.gov (season report)."""
-    # 1) look the co-op station up with the HOMR API (name, elevation, still active?)
-    homr = get(HOMR_SEARCH, params={"qid": f"GHCND:{ghcnd}"}).json()
-    stations = homr.get("stationCollection", {}).get("stations", [])
-    if not stations:
-        raise RuntimeError(f"HOMR has no station GHCND:{ghcnd}")
-    st = stations[0]
-    name = st.get("header", {}).get("preferredName", ghcnd)
-    elev = next((e.get("elevationFeet") for e in st.get("location", {}).get("elevations", [])
-                 if e.get("elevationFeet")), None)
-    if st.get("header", {}).get("por", {}).get("endDate") != "Present":
-        print(f"  note: HOMR lists {ghcnd} as no longer active", file=sys.stderr)
-    name_elev = f"{name} ({int(float(elev)):,} ft)" if elev else name
-    short = name.split(",")[0].title()
-
-    # 2) daily co-op data from the NCEI Access Data Service
-    end = dt.datetime.now(TZ).date()
-    start = end - dt.timedelta(days=days)
+def coop_snow(ghcnd: str, start: dt.date, end: dt.date) -> pd.DataFrame:
+    """Daily new snow (SNOW) and snow depth (SNWD), inches, from the NCEI Access Data
+    Service. Arrives days to weeks late."""
     data = get(NCEI_DATA, params={
         "dataset": "daily-summaries", "stations": ghcnd, "startDate": start.isoformat(),
-        "endDate": end.isoformat(), "dataTypes": "TMAX,TMIN,PRCP,SNOW,SNWD",
+        "endDate": end.isoformat(), "dataTypes": "SNOW,SNWD",
         "format": "json", "units": "standard"}).json()
     df = pd.DataFrame(data) if data else pd.DataFrame({"DATE": []})
     df.index = pd.to_datetime(df["DATE"])
-    for c in ["TMAX", "TMIN", "PRCP", "SNOW", "SNWD"]:
-        df[c] = pd.to_numeric(df.get(c), errors="coerce")
-    df = df.reindex(pd.date_range(start, end, freq="D"))
-    daily = pd.DataFrame({"high": df.TMAX, "low": df.TMIN}, index=df.index)
+    for c in ("SNOW", "SNWD"):
+        df[c] = pd.to_numeric(df[c], errors="coerce") if c in df else np.nan
+    return df[["SNOW", "SNWD"]].reindex(pd.date_range(start, end, freq="D"))
 
-    # 3) the nearby mesonet station's hourly snow depth and 6-hour snowfall (weather.gov)
-    s_depth = s_snow6 = pd.Series(dtype=float)
-    removed, s_label = (0, 0), ""
-    if snow_station:
-        s_name, s_elev, s_id = snow_station
-        s_label = f"{s_name} ({s_elev:,} ft)"
+
+def snow_section(rep: Report, site: Site, days: int, obs_source=None):
+    """Snow depth and new snow per day at the area's stations with snow sensors, with the
+    NCEI co-op's daily readings as an extra when they can be had. obs_source: a function
+    returning this run's fresh readings; without it (season report) only data/ is used."""
+    end = dt.datetime.now(TZ).date()
+    start = end - dt.timedelta(days=days)
+    t0 = pd.Timestamp(start).tz_localize(TZ)
+    fresh = obs_source() if obs_source else {}
+    info = {sid: (name, elev) for name, elev, sid in site.stations}
+    stations = []
+    for sid in site.snow_stations:
+        frames = [f for f in (load_saved_obs(sid), fresh.get(sid)) if f is not None and not f.empty]
+        if not frames:
+            continue
+        obs = pd.concat(frames)
+        obs = obs[~obs.index.duplicated(keep="last")].sort_index()
+        obs = obs[obs.index >= t0]
+        depth = snow_qc(obs)[0].dropna()
+        board = obs["board"].astype(float) if "board" in obs else pd.Series(np.nan, index=obs.index)
+        board = board.dropna()
+        fall, cleared = board_snowfall(board)
+        # A day whose board falls an inch or more at least twice without being cleared is a
+        # jumping sensor, not snow (Spruces, early Dec 2026): leave its new snow out.
+        drops = ((board.diff() <= -1) & ~cleared).groupby(board.index.normalize()).sum()
+        bad = [d.tz_localize(None) for d in drops.index[drops >= 2]]
+        fall = fall[~fall.index.normalize().tz_localize(None).isin(bad)].dropna()
+        if depth.empty and fall.empty:
+            continue
+        for x in (depth, fall):
+            x.index = x.index.tz_localize(None)
+        stations.append((*info[sid], depth, fall, bad))
+    if not stations:
+        raise RuntimeError("no snow readings from " + ", ".join(site.snow_stations))
+
+    coop, coop_note = None, ""
+    if site.coop:
         try:
-            obs = load_saved_obs(s_id) if saved_only else scrape_wrh([s_id], days).get(s_id)
-            if obs is not None and not obs.empty:
-                obs = obs[obs.index >= pd.Timestamp(start).tz_localize(TZ)]
-                s_depth, s_snow6, *removed = snow_qc(obs)
-                s_depth.index = s_depth.index.tz_localize(None)
-                s_snow6.index = s_snow6.index.tz_localize(None)
-        except Exception as e:
-            print(f"  snow data for {s_name} unavailable: {e}", file=sys.stderr)
-    if not data and s_depth.dropna().empty:
-        raise RuntimeError(f"NCEI returned no daily data for {ghcnd} since {start}")
+            coop = coop_snow(site.coop[1], start, end)
+        except Exception as e:  # an extra: the page doesn't depend on it
+            print(f"  NCEI co-op {site.coop[1]} unavailable: {e}", file=sys.stderr)
+            coop_note = f"  NCEI's {site.coop[0]} readings couldn't be downloaded this time."
+        else:
+            if coop.isna().all().all():
+                coop, coop_note = None, f"  NCEI has no {site.coop[0]} readings for these dates."
+    coop_snowfall = coop is not None and coop.SNOW.notna().any()
 
-    fig, (a1, a2, a3) = plt.subplots(3, 1, figsize=LAND, sharex=True,
-                                     gridspec_kw=dict(height_ratios=[2.6, 1.8, 1.8], hspace=0.3,
-                                                      left=0.07, right=0.96, top=0.86, bottom=0.08))
-    header(fig, f"{name_elev}" + (f" + {s_label}" if s_label else "")
-           + f" — last {days} days",
-           f"Co-op {ghcnd}: daily, looked up with the HOMR API, data from the NCEI Access Data "
-           f"Service (lags days to weeks)" + (f"  ·  {snow_station[2]}: hourly, weather.gov"
-                                               if snow_station else ""))
-    candlestick_temp(a1, daily, f"Daily temperature (high/low) — {short} co-op")
+    boards = [x for x in stations if len(x[3]) or x[4]]
+    n = len(boards) + coop_snowfall
+    fig, axes = plt.subplots(n + 1, 1, figsize=PAGE, sharex=True, squeeze=False, gridspec_kw=dict(
+        height_ratios=[2.2] + [1.0] * n, hspace=0.42, left=0.08, right=0.95, top=0.87,
+        bottom=0.10 if n > 2 else 0.30))
+    header(fig, f"Snow — {site.title}, last {days} days",
+           "Snow depth (hourly) and new snow per day, midnight to midnight, from the stations' snow sensors")
+    axes = axes[:, 0]
+    colors = [C_STN_SNOW, "#7a5ea8", "#5b8c3e", "#b5532a"]
+    a0 = axes[0]
+    for (name, elev, depth, *_), col in zip(stations, colors):
+        if len(depth):
+            # hourly grid, so stretches without readings show as gaps
+            a0.plot(depth.resample("h").mean().interpolate(limit=6, limit_area="inside"),
+                    color=col, lw=1.6,
+                    label=f"{name}: {depth.iloc[-1]:.0f} in now")
+    if coop is not None and coop.SNWD.notna().any():
+        a0.plot(coop.index + pd.Timedelta(hours=12), coop.SNWD, color=C_COOP_SNOW, lw=0,
+                marker="o", ms=4, label=f"{site.coop[0]} NCEI co-op (daily)")
+    a0.set_ylabel("in")
+    a0.set_ylim(0, a0.get_ylim()[1] * 1.22)
+    a0.set_title("Snow depth", loc="left", fontsize=10, weight="bold")
+    a0.legend(loc="upper left", fontsize=7.5, frameon=False, ncol=2)
 
-    # snowfall: co-op new snow per day (wide bars) + station snowfall per 6 h (narrow bars)
-    a2.bar(df.index + pd.Timedelta(hours=12), df.SNOW, width=0.8, color=C_COOP_SNOW, alpha=0.55,
-           label=f"{short} co-op: new snow per day")
-    s6 = s_snow6.dropna()
-    if len(s6):
-        a2.bar(s6.index - pd.Timedelta(hours=3), s6, width=0.22, color=C_STN_SNOW,
-               label=f"{snow_station[0]}: snowfall per 6 h")
-    a2.set_ylabel("in")
-    a2.set_title("Snowfall", loc="left", fontsize=10, weight="bold")
-    a2.legend(loc="upper left", fontsize=7, frameon=False, ncol=2)
-    top = np.nanmax([df.SNOW.max(skipna=True) if df.SNOW.notna().any() else 0,
-                     s6.max() if len(s6) else 0, 1])
-    a2.set_ylim(0, top * 1.35)
-
-    # snow depth: station hourly line + co-op daily dots
-    if s_depth.notna().any():
-        a3.plot(s_depth.index, s_depth, color=C_STN_SNOW, lw=1.6,
-                label=f"{snow_station[0]} (hourly)")
-    a3.plot(df.index + pd.Timedelta(hours=12), df.SNWD, color=C_COOP_SNOW, lw=0, marker="o", ms=4,
-            label=f"{short} co-op (daily)")
-    a3.set_ylabel("in")
-    a3.set_ylim(bottom=0)
-    a3.set_title("Snow depth", loc="left", fontsize=10, weight="bold")
-    a3.legend(loc="upper left", fontsize=7, frameon=False, ncol=2)
-    date_axis(a3)
-    a3.set_xlim(pd.Timestamp(start), pd.Timestamp(end) + pd.Timedelta(days=1))
-    if not (df.SNOW.notna().any() or df.SNWD.notna().any() or len(s6) or s_depth.notna().any()):
-        a2.text(0.5, 0.5, "No snowfall reported for this window", transform=a2.transAxes,
-                ha="center", va="center", fontsize=9, color=C_MUTED)
-
-    parts = []
-    for label, cols in (("temperature", ["TMAX", "TMIN"]), ("snow", ["SNOW", "SNWD"])):
-        last = df.dropna(subset=cols, how="all").index.max()
-        parts.append(f"{label} {last:%b %d}" if pd.notna(last) else f"{label} none")
-    note = "latest co-op day: " + ", ".join(parts)
-    if snow_station and s_depth.notna().any():
-        note += f"  ·  {snow_station[0]} depth now {s_depth.dropna().iloc[-1]:.0f} in"
-    if sum(removed):
-        note += f"  ·  sensor spikes removed: {removed[0]} depth, {removed[1]} snowfall"
-    fig.text(0.96, 0.89, note, ha="right", fontsize=7.5, color=C_MUTED)
-    rep.save(fig, f"History: NCEI {short} co-op station")
+    now = pd.Timestamp(dt.datetime.now(TZ).replace(tzinfo=None))
+    daily = [f.groupby(f.index.normalize()).sum() for *_, f, _ in boards]
+    if coop_snowfall:
+        daily.append(coop.SNOW.dropna())
+    top = max([d.max() for d in daily if len(d)] + [1]) * 1.3
+    for i, (ax, d) in enumerate(zip(axes[1:], daily)):
+        own = i < len(boards)
+        if own:
+            name, elev, _, fall, bad = boards[i]
+            title = f"New snow per day: {name} ({elev:,} ft)"
+            note = "  ·  ".join(f"{lab} {fall[fall.index > now - pd.Timedelta(hours=h)].sum():.1f} in"
+                                for lab, h in (("24 h", 24), ("72 h", 72), ("7 days", 168))) \
+                if len(fall) else "no new-snow readings"
+            if len(fall) and fall.index[0] > pd.Timestamp(start) + pd.Timedelta(days=2):
+                note += f"  ·  from {fall.index[0]:%b %d}"
+            for day in bad:
+                ax.axvspan(day, day + pd.Timedelta(days=1), color="#b0b0b0", alpha=0.35, lw=0)
+        else:
+            title = f"New snow per day: {site.coop[0]} NCEI co-op"
+            note = f"latest reading {d.index.max():%b %d}"
+        ax.set_axisbelow(True)
+        ax.bar(d.index + pd.Timedelta(hours=12), d, width=0.8,
+               color=colors[[x[0] for x in stations].index(name)] if own else C_COOP_SNOW)
+        if days <= 45:
+            for t, v in d.items():
+                if v >= 0.25:
+                    ax.annotate(f"{v:.1f}", (t + pd.Timedelta(hours=12), v), xytext=(0, 2),
+                                textcoords="offset points", ha="center", fontsize=6.5)
+        ax.set_ylim(0, top)
+        ax.set_ylabel("in")
+        ax.set_title(title, loc="left", fontsize=10, weight="bold")
+        ax.set_title(note, loc="right", fontsize=8, color=C_TEXT)
+    date_axis(axes[-1])
+    axes[-1].set_xlim(pd.Timestamp(start), pd.Timestamp(end) + pd.Timedelta(days=1))
+    fig.text(0.08, axes[-1].get_position().y0 - 0.035,
+             "New snow adds up the hourly gains on each station's new-snow board. Settling, wind and "
+             "sensor wobble\nmake it approximate, and snow that falls in the hour the board is cleared "
+             "isn't counted.\n" + ("The NCEI co-op observer reports once a day; the data arrives about "
+                                   "a week late." if coop is not None else coop_note.strip())
+             + ("\nGray days: the sensor was jumping around, so new snow is left out."
+                if any(x[4] for x in boards) else ""),
+             fontsize=7.8, color=C_MUTED, va="top")
+    rep.save(fig, "Snow history")
 
 
 # --------------------------------------------------------------------------- history: Synoptic
@@ -2009,7 +2029,7 @@ def scrape_wrh(stids: list[str], days: int, rh: bool = False) -> dict[str, pd.Da
     """Read the hourly observation table that weather.gov's station timeseries page
     (https://www.weather.gov/wrh/timeseries?site=<ID>) draws in the browser. The table
     is built by JavaScript, so this drives headless Chromium through Playwright.
-    One visit per station per run: results are cached per station, so the NCEI page,
+    One visit per station per run: results are cached per station, so the snow page,
     the station pages and both PDF passes share them."""
     todo = [s for s in stids if (s, days) not in _WRH_CACHE]
     if not todo:
@@ -2056,7 +2076,7 @@ def _parse_wrh_table(rows: list[list[str]], now: dt.datetime, rh: bool = False) 
     i_t, i_temp, i_dir, i_spd, i_gst = (col("Date/Time"), col("Temp."), col("Wind Direction"),
                                         col("Wind Speed"), col("Wind Gust"))
     i_depth, i_snow6 = col("Snow Depth"), col("Snowfall 6 Hour")  # only some stations
-    i_rh, i_board = col("Relative Humidity"), col("Snow Interval")  # hourly report only
+    i_rh, i_board = col("Relative Humidity"), col("Snow Interval")  # new-snow board
     if i_t is None or i_temp is None:
         raise RuntimeError(f"unexpected table columns: {hdr}")
 
@@ -2095,9 +2115,11 @@ def _parse_wrh_table(rows: list[list[str]], now: dt.datetime, rh: bool = False) 
     df = pd.DataFrame(recs, columns=["time", "temp", "wind", "gust", "wdir", "depth",
                                      "snow6", "rh", "board"]).set_index("time")
     if not rh:
-        df = df.drop(columns=["rh", "board"])
+        df = df.drop(columns=["rh"])
     if df[["depth", "snow6"]].isna().all().all():
         df = df.drop(columns=["depth", "snow6"])  # station doesn't measure snow
+    if df["board"].isna().all():
+        df = df.drop(columns=["board"])
     df.index = df.index.tz_localize(TZ, ambiguous="NaT", nonexistent="shift_forward")
     df = df[df.index.notna()]
     return df[~df.index.duplicated()].sort_index()
@@ -3087,7 +3109,7 @@ def title_page(rep: Report, site: Site, days: int, statuses: list[tuple[str, str
     srcs = sources or ([UAC_URL, f"{UAC_EXPLORER} (avalanches, {AVY_REGION})", AFD_URL]
             + [p.url for p in site.points]
             + [f"{PLUME_PAGE}?t={m}&d=PL&r={site.plume_station}" for m in PLUME_MODELS]
-            + (["https://www.ncei.noaa.gov/access/homr/api"] if site.ncei_ghcnd else [])
+            + ([NCEI_DATA] if site.coop else [])
             + [f"{WRH_TIMESERIES}?site={ids}&hourly=true&hours=720",
                "https://api.synopticdata.com/v2 (fallback)",
                "https://api.weather.gov (station observations, fallback)",
@@ -3480,10 +3502,10 @@ def season_start_date(today: dt.date, mmdd: str = "10-23") -> dt.date:
 
 def build_season_report(site: Site, start: dt.date, now: dt.datetime, outdir: str,
                         overrides: dict[str, str] | None = None) -> str:
-    """Season-to-date history report for one area: the NCEI co-op page, every station
+    """Season-to-date history report for one area: the snow page, every station
     page and the season's avalanches, from `start` to today. Station data comes only from
-    the saved files in data/ (no scraping), so it can run locally any time; the NCEI page
-    and the avalanche page fetch their season data from NCEI and the UAC. No forecasts.
+    the saved files in data/ (no scraping), so it can run locally any time; the snow
+    page's co-op readings and the avalanche page come from NCEI and the UAC. No forecasts.
     Writes reports/<area>_season_report_<start>_<today>.pdf and returns its path.
 
     Run it with:  python weather_report.py --season          (all three areas)
@@ -3494,10 +3516,8 @@ def build_season_report(site: Site, start: dt.date, now: dt.datetime, outdir: st
     period = f"season {start:%b %d} – {today:%b %d %Y}"
     out = os.path.join(outdir, f"{site.key}_season_report_{start:%Y%m%d}_{today:%Y%m%d}.pdf")
     sections = []
-    if site.ncei_ghcnd:
-        sections.append(("History: NCEI / HOMR",
-                         lambda r: ncei_section(r, days - 1, site.ncei_ghcnd, site.snow_station,
-                                                saved_only=True)))
+    if site.snow_stations:
+        sections.append(("Snow history", lambda r: snow_section(r, site, days - 1)))
     sections.append((f"History: {site.history_label}",
                      lambda r: station_section(r, site, None, days, overrides or {},
                                                saved_only=True, period=period,
@@ -3512,7 +3532,7 @@ def build_season_report(site: Site, start: dt.date, now: dt.datetime, outdir: st
     sections.append(("Station map", lambda r: station_map_section(r, site)))
     ids = "|".join(sid for _, _, sid in site.stations)
     srcs = ([f"data/obs_<ID>.csv (saved weather.gov station history: {ids})"]
-            + (["https://www.ncei.noaa.gov/access/homr/api", NCEI_DATA] if site.ncei_ghcnd else [])
+            + ([NCEI_DATA] if site.coop else [])
             + [f"{UAC_EXPLORER} (avalanches, {AVY_REGION})", f"{TERRAIN_TILES} (station map terrain)"])
     write_report(site, sections, out, now, f"{site.title} season report",
                  lambda rep, st: title_page(rep, site, days, st, subtitle="Season history report",
@@ -3538,9 +3558,10 @@ def build_report(site: Site, args, overrides: dict[str, str], now: dt.datetime,
                      lambda r: plume_section(r, site.plume_station, site.plume_name)))
     sections.append(("RRFS hourly snow plumes (U of U)",
                      lambda r: plume_section(r, site.plume_station, site.plume_name, "rrfsqsf")))
-    if site.ncei_ghcnd:
-        sections.append(("History: NCEI / HOMR",
-                         lambda r: ncei_section(r, args.days, site.ncei_ghcnd, site.snow_station)))
+    if site.snow_stations:
+        sections.append(("Snow history", lambda r: snow_section(
+            r, site, args.days, obs_source=lambda: fetch_station_obs(
+                site.stations, args.synoptic_token, args.days, overrides)[1])))
     sections.append((f"History: {site.history_label}",
                      lambda r: station_section(r, site, args.synoptic_token, args.days, overrides)))
     # no pages of its own: reports how the station pages' satellite sky data came in; a
@@ -3576,7 +3597,7 @@ def main(argv=None):
                     help="Synoptic Data API token (or env SYNOPTIC_TOKEN); fallback source only")
     ap.add_argument("--season", action="store_true",
                     help="instead of the daily reports, build season-to-date history reports "
-                         "(NCEI, station history, avalanches) from the saved station data")
+                         "(snow, station history, avalanches) from the saved station data")
     ap.add_argument("--season-start", default="10-23",
                     help="season start as MM-DD (default 10-23); the most recent one is used")
     ap.add_argument("--refresh-url", default=os.environ.get("REFRESH_URL", ""),

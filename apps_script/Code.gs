@@ -5,7 +5,7 @@
  * instead (a manual "workflow_dispatch" run, which GitHub starts within about a minute).
  *
  *   tick()   runs every 10 minutes (time trigger). After each report slot in SLOTS (5:30 AM,
- *            7:30 AM and 7:30 PM Mountain; 5:30 PM is a follow-on-only slot, see below)
+ *            7:30 AM, 5:30 PM and 7:30 PM Mountain)
  *            it starts a run if that slot's reports aren't
  *            published yet, and retries once if the run had a failed section. Each slot
  *            says whether its run emails the reports.
@@ -45,7 +45,7 @@ const TZ = 'America/Denver';
 const SLOTS = [
   { h: 5,  m: 30, email: false, follow: true  },
   { h: 7,  m: 30, email: true,  follow: false },
-  { h: 17, m: 30, email: false, follow: true,  report: false },
+  { h: 17, m: 30, email: false, follow: true  },
   { h: 19, m: 30, email: true,  follow: false },
 ];
 const RETRY_AFTER_MIN = 60;          // start the slot's run again if nothing new after this

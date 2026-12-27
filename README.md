@@ -79,19 +79,19 @@ a minute.
 
 | When (Mountain time) | What |
 |---|---|
-| Just after 5:30 AM | Website refresh only, no email (and the optional follow-on workflow, below) |
-| 5:30 PM | Optional follow-on workflow only (below); the weather reports are left alone |
+| Just after 5:30 AM and 5:30 PM | Website refresh only, no email (and the optional follow-on workflow, below) |
 | Just after 7:30 AM and 7:30 PM | Reports built, published and emailed |
-| All three | The script starts a run if that slot's reports aren't published yet (checks every 10 minutes; tries again after an hour, up to 3 times). Slot times and which ones email are set in `SLOTS` at the top of `Code.gs` |
+| All four | The script starts a run if that slot's reports aren't published yet (checks every 10 minutes; tries again after an hour, up to 3 times). Slot times and which ones email are set in `SLOTS` at the top of `Code.gs` |
 | 15–20 minutes past every hour | PCMV - Hourly report only (`hourly-report.yml`, started by `hourlyTick`); website only |
 | 20 minutes after a run with a failed section | One retry (email subject gets `(updated)`) |
 | Anytime, from the web page | **Refresh now** button, shown when the reports are more than 7 hours old; updates the website (no email) |
 | Every 3 hours (GitHub schedule) | Backup only: builds if nothing was published for more than 13 hours, otherwise stops within seconds |
 
 **Optional follow-on workflow.** The script can also start a workflow in another repository
-once per slot marked `follow: true`: after the 5:30 AM slot's reports are published (or an
-hour after the slot if they never are), and at 5:30 PM, a follow-on-only slot
-(`report: false`) that doesn't touch the weather reports. Set Script properties
+once per slot marked `follow: true`: after the 5:30 AM and 5:30 PM slots' reports are
+published (or an hour after the slot if they never are), so it uses the newest station data.
+A slot with `report: false` would start only the follow-on workflow and leave the weather
+reports alone. Set Script properties
 `FOLLOW_REPO` (`owner/name`) and `FOLLOW_WORKFLOW` (its file name, e.g. `loading.yml`), and
 give the token **Actions: Read and write** on that repository too. `checkSetup` reports
 whether the token reaches it.
